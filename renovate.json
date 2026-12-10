@@ -1,0 +1,30 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>dbensmith/renovate-config:app"],
+  "description": "Public repo. Every non-major update runs daily and automerges to main by branch (no PR) once CI passes; Renovate opens a PR only when CI fails. Majors wait for Dependency Dashboard approval until CI can prove upgrades. 24h minimum release age, except security fixes, which go out at once. mise itself is not pinned: bootstrap installs the latest mise and mise.toml keeps only min_version.",
+  "schedule": ["before 6am"],
+  "minimumReleaseAge": "24 hours",
+  "automerge": true,
+  "automergeType": "branch",
+  "packageRules": [
+    {
+      "description": "Majors stay approval-gated.",
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Daily automerge for every non-major update, overriding the shared preset's weekly grouping.",
+      "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest", "lockFileMaintenance"],
+      "schedule": ["before 6am"],
+      "automerge": true,
+      "automergeType": "branch"
+    }
+  ],
+  "vulnerabilityAlerts": {
+    "schedule": ["at any time"],
+    "minimumReleaseAge": null,
+    "automerge": true,
+    "automergeType": "branch"
+  }
+}
