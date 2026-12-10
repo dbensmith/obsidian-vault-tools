@@ -6,20 +6,27 @@
 //
 //   - desktop  (default on Windows/macOS/Linux with GUI):
 //       1. Linter fallback deps  npm ci into per-machine folder outside every vault
-//       2. Agent hooks           verify user-level ~/.claude/settings.json & ~/.gemini/settings.json
-//                                hooks (absolute paths, CLI-first obsidian-lint.cjs) by running each
-//                                once on a scratch note
+//       2. Agent hooks           install/verify marker-based hooks for Claude Code
+//                                (~/.claude/settings.json), Antigravity CLI
+//                                (~/.gemini/config/hooks.json) and OpenCode
+//                                (~/.config/opencode/plugins/obsidian-vault-tools.js),
+//                                all funnelling into scripts/hooks/agent-hook.cjs with
+//                                absolute paths; --check also runs each installed hook
+//                                once on a scratch note in a temporary vault
 //       3. Desktop Sync (CLI)    refuse if `ob` is linked; verify Obsidian CLI + desktop Sync status
 //                                per vault (printing exact one-time in-app connect steps if disconnected);
 //                                deploy Linter + B1-safe plugins & sync canonical Linter rules
 //
 //   - headless (explicit opt-in / servers without GUI):
 //       1. Linter fallback deps
-//       2. Agent hooks check (if present)
+//       2. Agent hooks install/check (only for harnesses present, unless --harness forces them)
 //       3. Headless Sync (`ob`): sign in from 1Password, disconnect/assert desktop Sync disconnected,
 //                                link + pull-only first sync, apply settings, deploy plugins
 //
 // Flags: --role desktop|headless   override auto-detected machine role
+//        --harness claude,agy,opencode
+//                                 only install hooks for these harnesses (forces them
+//                                 even when no config dir/binary is present)
 //        --no-sync                 skip Sync & plugin deployment steps
 //        --check                   report what would change; change nothing (exit 1 on drift)
 
@@ -31,6 +38,7 @@ const { spawnSync } = require('node:child_process');
 
 const configLib = require('./lib/config.cjs');
 const secretsLib = require('./lib/secrets.cjs');
+const hooksLib = require('./hooks/writers.cjs');
 const REPO_ROOT = configLib.REPO_ROOT;
 const CHECK = process.argv.includes('--check');
 const NO_SYNC = process.argv.includes('--no-sync');
@@ -43,6 +51,15 @@ function parseRoleFlag(argv = process.argv.slice(2)) {
     if (argv[i].startsWith('--role=')) return argv[i].slice('--role='.length);
   }
   return null;
+}
+
+function parseHarnessFlag(argv = process.argv.slice(2)) {
+  const values = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--harness' && argv[i + 1]) values.push(argv[++i]);
+    else if (String(argv[i]).startsWith('--harness=')) values.push(String(argv[i]).slice('--harness='.length));
+  }
+  return values.length ? hooksLib.parseHarnessList(values.join(',')) : null;
 }
 
 const step = (name, status, detail = '') => {
@@ -79,7 +96,7 @@ function linterDeps() {
   return step('Linter deps', 'changed', deps);
 }
 
-// 2. Agent hooks (user-level via chezmoi, absolute paths, scratch-note verified) -----------------
+// 2. Agent hooks (writers in scripts/hooks/writers.cjs; absolute paths, scratch-note verified in --check) --
 function isAbsoluteHookCommand(cmd) {
   const s = String(cmd || '').trim();
   if (!s) return false;
@@ -183,91 +200,24 @@ function testHookCommandOnScratchNote(hookEntry, opts = {}) {
   }
 }
 
-function extractLinterHooksFromSettings(settingsFile, eventKeys) {
-  const text = readText(settingsFile);
-  if (!text) return { exists: false, hooks: [] };
-  let parsed;
-  try { parsed = JSON.parse(text); } catch (e) { return { exists: true, parseError: e.message, hooks: [] }; }
-  const found = [];
-  const allHooks = parsed.hooks || {};
-  for (const ev of eventKeys) {
-    for (const group of allHooks[ev] || []) {
-      for (const h of group.hooks || []) {
-        const cmd = String(h.command || '');
-        if (/obsidian-linter\/(?:obsidian-)?lint\.cjs/.test(cmd)) {
-          found.push({ event: ev, ...h });
-        }
-      }
-    }
-  }
-  return { exists: true, hooks: found };
-}
-
 function verifyAgentHooks(opts = {}) {
-  const home = opts.homedir || os.homedir();
-  const specs = [
-    {
-      label: 'Claude user hooks',
-      file: path.join(home, '.claude', 'settings.json'),
-      requiredEvents: ['PostToolUse', 'Stop'],
+  const checkOnly = opts.check ?? opts.checkOnly ?? CHECK;
+  const harnesses = opts.harnesses !== undefined
+    ? opts.harnesses
+    : parseHarnessFlag(opts.argv || process.argv.slice(2));
+  const labels = { claude: 'Claude Code hooks', agy: 'Antigravity CLI hooks', opencode: 'OpenCode plugin' };
+  return hooksLib.installAgentHooks({
+    ...opts,
+    checkOnly,
+    harnesses,
+    onResult: (res) => {
+      const status = res.status === 'skipped' ? 'skip' : res.status;
+      const detail = res.reasons && res.reasons.length ? res.reasons.join('; ') : (res.file || '');
+      step(`${labels[res.harness] || res.harness} (${res.harness})`, status, detail);
     },
-    {
-      label: 'Gemini/agy user hook',
-      file: path.join(home, '.gemini', 'settings.json'),
-      requiredEvents: ['AfterTool'],
-    },
-  ];
-
-  const results = [];
-  for (const spec of specs) {
-    const info = extractLinterHooksFromSettings(spec.file, spec.requiredEvents);
-    if (!info.exists) {
-      step(spec.label, 'drift', `${spec.file} not found — run \`chezmoi apply\``);
-      results.push({ label: spec.label, status: 'drift' });
-      continue;
-    }
-    if (info.parseError) {
-      step(spec.label, 'fail', `${spec.file} invalid JSON: ${info.parseError}`);
-      results.push({ label: spec.label, status: 'fail' });
-      continue;
-    }
-    const missingEvents = spec.requiredEvents.filter((ev) => !info.hooks.some((h) => h.event === ev));
-    if (missingEvents.length > 0) {
-      step(spec.label, 'drift', `missing ${missingEvents.join(', ')} Obsidian Linter hook(s) in ${spec.file} — run \`chezmoi apply\``);
-      results.push({ label: spec.label, status: 'drift' });
-      continue;
-    }
-    const oldScript = info.hooks.find((h) => !String(h.command || '').includes('obsidian-lint.cjs'));
-    if (oldScript) {
-      step(spec.label, 'drift', `${spec.file} still points to legacy lint.cjs (not obsidian-lint.cjs) — run \`chezmoi apply\``);
-      results.push({ label: spec.label, status: 'drift' });
-      continue;
-    }
-    const nonAbs = info.hooks.find((h) => !isAbsoluteHookCommand(h.command));
-    if (nonAbs) {
-      step(spec.label, 'drift', `${spec.file} ${nonAbs.event} hook does not use absolute paths — run \`chezmoi apply\``);
-      results.push({ label: spec.label, status: 'drift' });
-      continue;
-    }
-
-    let hookFailed = null;
-    for (const h of info.hooks) {
-      const testRes = testHookCommandOnScratchNote(h, opts);
-      if (!testRes.ok) {
-        hookFailed = `${h.event}: ${testRes.reason}`;
-        break;
-      }
-    }
-    if (hookFailed) {
-      step(spec.label, 'fail', `scratch-note test failed (${hookFailed})`);
-      results.push({ label: spec.label, status: 'fail' });
-    } else {
-      step(spec.label, 'ok', `${info.hooks.length} hook(s) verified on scratch note (${spec.file})`);
-      results.push({ label: spec.label, status: 'ok' });
-    }
-  }
-  return results;
+  });
 }
+const installAgentHooks = (opts = {}) => verifyAgentHooks({ ...opts, check: opts.check ?? opts.checkOnly });
 
 // 3. Obsidian Desktop App + CLI helpers ----------------------------------------------------------
 function appOpenVaults() {
@@ -714,10 +664,20 @@ if (require.main === module) {
 module.exports = {
   REPO_ROOT,
   parseRoleFlag,
+  parseHarnessFlag,
   ensureFile,
   isAbsoluteHookCommand,
   testHookCommandOnScratchNote,
   verifyAgentHooks,
+  installAgentHooks,
+  writeClaudeHooks: hooksLib.writeClaudeHooks,
+  writeAgyHooks: hooksLib.writeAgyHooks,
+  writeOpenCodePlugin: hooksLib.writeOpenCodePlugin,
+  checkClaudeHooks: hooksLib.checkClaudeHooks,
+  checkAgyHooks: hooksLib.checkAgyHooks,
+  checkOpenCodePlugin: hooksLib.checkOpenCodePlugin,
+  resolveNodePath: hooksLib.resolveNodePath,
+  buildHookCommand: hooksLib.buildHookCommand,
   appOpenVaults,
   openVaultInApp,
   waitForVaultReady,

@@ -11,6 +11,9 @@ const {
   desktopSync,
   isAbsoluteHookCommand,
   testHookCommandOnScratchNote,
+  parseHarnessFlag,
+  verifyAgentHooks,
+  resolveNodePath,
   syncVault,
   headlessSync,
 } = require('./setup-machine.cjs');
@@ -425,6 +428,93 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
   it('isAbsoluteHookCommand rejects bare mise or $CLAUDE_PROJECT_DIR and accepts absolute paths', () => {
     assert.equal(isAbsoluteHookCommand('mise -C "$CLAUDE_PROJECT_DIR" exec -- node lint.cjs --hook'), false);
     assert.equal(isAbsoluteHookCommand('"C:/Program Files/WinGet/Packages/mise/mise.exe" -C "C:/Users/user/obsidian-vault-tools" exec -- node "C:/Users/user/obsidian-vault-tools/scripts/obsidian-linter/obsidian-lint.cjs" --hook'), true);
+  });
+
+  it('parseHarnessFlag parses --harness values in all forms', () => {
+    assert.deepEqual(parseHarnessFlag(['--harness', 'claude,agy']), ['claude', 'agy']);
+    assert.deepEqual(parseHarnessFlag(['--harness=opencode']), ['opencode']);
+    assert.deepEqual(parseHarnessFlag(['--harness', 'claude', '--harness=agy,opencode']), ['claude', 'agy', 'opencode']);
+    assert.equal(parseHarnessFlag([]), null);
+    assert.equal(parseHarnessFlag(['--check']), null);
+  });
+
+  it('verifyAgentHooks writes hooks for a fake HOME and is idempotent', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-hooks-home-'));
+    try {
+      const opts = {
+        homedir: home,
+        check: false,
+        harnesses: ['claude'],
+        nodePath: process.execPath,
+        scriptPath: path.join(__dirname, 'hooks', 'agent-hook.cjs'),
+        existsSync: () => true,
+      };
+      const first = verifyAgentHooks(opts);
+      assert.equal(first.find((r) => r.harness === 'claude').status, 'changed', JSON.stringify(first));
+      assert.equal(first.find((r) => r.harness === 'agy').status, 'skipped');
+      const settingsFile = path.join(home, '.claude', 'settings.json');
+      assert.equal(fs.existsSync(settingsFile), true);
+      const settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+      assert.match(settings.hooks.PostToolUse[0].hooks[0].command, /agent-hook\.cjs/);
+      const second = verifyAgentHooks(opts);
+      assert.equal(second.find((r) => r.harness === 'claude').status, 'ok', JSON.stringify(second));
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it('verifyAgentHooks --check reports drift without writing, then verifies installed hooks on a scratch note', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-hooks-check-'));
+    try {
+      const base = {
+        homedir: home,
+        harnesses: ['claude'],
+        nodePath: process.execPath,
+        scriptPath: path.join(__dirname, 'hooks', 'agent-hook.cjs'),
+        pluginSourceDir: path.join(__dirname, 'obsidian-linter', 'fixtures', 'fake-linter'),
+      };
+      // Nothing installed yet: drift, and no file is created.
+      const missing = verifyAgentHooks({ ...base, check: true });
+      assert.equal(missing.find((r) => r.harness === 'claude').status, 'drift', JSON.stringify(missing));
+      assert.equal(fs.existsSync(path.join(home, '.claude', 'settings.json')), false);
+
+      verifyAgentHooks({ ...base, check: false });
+      // Installed: check mode runs the real Claude commands (PostToolUse + Stop)
+      // against scratch notes in a temporary vault and reports ok.
+      const checked = verifyAgentHooks({ ...base, check: true });
+      assert.equal(checked.find((r) => r.harness === 'claude').status, 'ok', JSON.stringify(checked));
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it('setup-machine CLI --check --harness reports Claude drift, then ok once installed (fake HOME)', () => {
+    const { spawnSync } = require('node:child_process');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-hooks-cli-'));
+    try {
+      const base = {
+        homedir: home,
+        harnesses: ['claude'],
+        nodePath: resolveNodePath({}),
+        scriptPath: path.join(__dirname, 'hooks', 'agent-hook.cjs'),
+        pluginSourceDir: path.join(__dirname, 'obsidian-linter', 'fixtures', 'fake-linter'),
+      };
+      const env = {
+        ...process.env,
+        USERPROFILE: home,
+        HOME: home,
+        OBSIDIAN_LINTER_DEPS: require('./obsidian-linter/deps-dir.cjs'),
+      };
+      const runCli = () => spawnSync(process.execPath, [
+        path.join(__dirname, 'setup-machine.cjs'), '--check', '--no-sync', '--harness', 'claude',
+      ], { encoding: 'utf8', env, timeout: 120000 });
+
+      const missing = runCli();
+      assert.equal(missing.status, 1, `${missing.stdout}${missing.stderr}`);
+      assert.match(missing.stdout, /Claude Code hooks \(claude\).*DRIFT|DRIFT.*Claude Code hooks/);
+      assert.equal(fs.existsSync(path.join(home, '.claude', 'settings.json')), false);
+
+      verifyAgentHooks({ ...base, check: false });
+      const installed = runCli();
+      assert.match(installed.stdout, /Claude Code hooks \(claude\)/);
+      assert.match(installed.stdout, /\[ok {5}\] Claude Code hooks/);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 
   it('testHookCommandOnScratchNote executes hook on a scratch note and confirms linting occurred', () => {
