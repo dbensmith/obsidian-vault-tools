@@ -1,0 +1,10 @@
+{
+  "shouldHandleRenames": true,
+  "shouldHandleDeletions": false,
+  "shouldRenameAttachmentFolder": true,
+  "shouldRenameAttachmentFiles": false,
+  "shouldDeleteEmptyNoteFolders": true,
+  "emptyFolderBehavior": "DeleteWithEmptyParents",
+  "shouldRescueSharedAttachments": true,
+  "rescueAttachmentUsedByMultipleNotesMode": "skip"
+}

@@ -1,0 +1,8 @@
+node_modules/
+*.local.json
+*.env.tpl
+!*.env.tpl.example
+mise.local.toml
+.env
+.env.*
+!.env.tpl.example

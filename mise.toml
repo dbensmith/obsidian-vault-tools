@@ -1,0 +1,45 @@
+min_version = "2026.12.3"
+
+[tools]
+node = "26"
+"npm:obsidian-headless" = "0.0.14"
+
+[tasks.setup]
+description = "Per-machine setup: linter deps, agent-hook check, and Sync/plugin deployment for this machine's role"
+run = "node {{ config_root }}/scripts/setup-machine.cjs"
+
+[tasks."setup:check"]
+description = "Check per-machine setup without changing anything (exit 1 on drift)"
+run = "node {{ config_root }}/scripts/setup-machine.cjs --check"
+
+[tasks.lint]
+description = "Check notes with the Obsidian Linter without changing them; extra args are note paths relative to your current directory"
+dir = "{{ cwd }}"
+run = "node {{ config_root }}/scripts/obsidian-linter/obsidian-lint.cjs --check"
+
+[tasks."lint:fix"]
+description = "Lint and fix notes in place; extra args are note paths relative to your current directory"
+dir = "{{ cwd }}"
+run = "node {{ config_root }}/scripts/obsidian-linter/obsidian-lint.cjs"
+
+[tasks."lint:diff"]
+description = "Show what the Obsidian Linter would change, without changing notes; extra args are note paths relative to your current directory"
+dir = "{{ cwd }}"
+run = "node {{ config_root }}/scripts/obsidian-linter/obsidian-lint.cjs --check --diff"
+
+[tasks."lint:all"]
+description = "Lint and fix every vault configured in config/sync.config.local.json"
+dir = "{{ cwd }}"
+run = "node {{ config_root }}/scripts/obsidian-linter/obsidian-lint.cjs --all"
+
+[tasks."lint:rules:sync"]
+description = "Push the canonical Linter rules (rules/obsidian-linter/data.json) to every configured vault"
+run = "node {{ config_root }}/scripts/obsidian-plugins/rules-sync.cjs"
+
+[tasks."lint:rules:check"]
+description = "Check every configured vault's Linter rules against the canonical copy without changing anything"
+run = "node {{ config_root }}/scripts/obsidian-plugins/rules-sync.cjs --check"
+
+[tasks.test]
+description = "Run every *.test.cjs test in this repo"
+run = "node --test"

@@ -1,0 +1,14 @@
+{
+  "name": "obsidian-linter-headless",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Deps for lint.cjs, which runs the vault's installed Obsidian Linter plugin headlessly. Installed per machine outside the vault by `mise run setup`.",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "entities": "4.5.0",
+    "moment": "2.30.1"
+  }
+}

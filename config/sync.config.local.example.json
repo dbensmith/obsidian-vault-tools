@@ -1,0 +1,12 @@
+{
+  "vaults": [
+    {
+      "folder": "Notes",
+      "remoteVault": "Notes"
+    },
+    {
+      "folder": "Work",
+      "remoteVault": "Work"
+    }
+  ]
+}

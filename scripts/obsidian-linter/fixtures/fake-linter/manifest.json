@@ -1,0 +1,6 @@
+{
+  "id": "obsidian-linter",
+  "name": "Obsidian Linter (test fixture)",
+  "version": "0.0.0-test",
+  "minAppVersion": "0.0.0"
+}

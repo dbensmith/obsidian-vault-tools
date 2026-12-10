@@ -1,0 +1,440 @@
+'use strict';
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {
+  checkDesktopSync,
+  assertDesktopSyncDisconnected,
+  disconnectDesktopSync,
+  desktopSync,
+  isAbsoluteHookCommand,
+  testHookCommandOnScratchNote,
+  syncVault,
+  headlessSync,
+} = require('./setup-machine.cjs');
+const common = require('./obsidian-sync/common.cjs');
+const { createSecrets } = require('./lib/secrets.cjs');
+const isObsCli = (cmd) => /(?:^|[/\\])Obsidian\.com$/i.test(cmd) || /(?:^|[/\\])obsidian$/i.test(cmd);
+
+describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
+  const vault = {
+    folder: 'Notes',
+    remoteVault: 'Notes',
+    path: path.resolve('C:\\Users\\user\\Obsidian\\Notes'),
+    sync: {
+      mode: 'bidirectional',
+      conflictStrategy: 'merge',
+      fileTypes: ['image'],
+      configs: ['app'],
+      excludedFolders: [],
+    },
+  };
+
+  const cfg = {
+    rootPath: path.resolve('C:\\Users\\user\\Obsidian'),
+    deviceName: 'test-host',
+    vaults: [vault],
+  };
+
+  const fastOpts = {
+    timeoutMs: 20,
+    pollMs: 1,
+    sleep: async () => {},
+    skipPluginDeploy: true,
+    isRunning: () => true,
+    skipWin32Minimize: true,
+  };
+
+  it('checkDesktopSync fails closed when vault is not open in Obsidian app', () => {
+    const mockCommon = {
+      run: () => { throw new Error('Obsidian.com should not be invoked when vault is not open'); },
+      obLinked: () => false,
+    };
+
+    const status = checkDesktopSync(mockCommon, vault, [], fastOpts);
+    assert.equal(status.status, 'unknown');
+    assert.throws(
+      () => assertDesktopSyncDisconnected(mockCommon, vault, [], fastOpts),
+      /cannot verify desktop Sync is disconnected.*not open in the Obsidian desktop app/i
+    );
+  });
+
+  it('checkDesktopSync fails closed without invoking Obsidian.com when Obsidian is not running', () => {
+    const mockCommon = {
+      run: () => { throw new Error('Obsidian.com must not be invoked when Obsidian is not running'); },
+      obLinked: () => false,
+    };
+
+    const status = checkDesktopSync(mockCommon, vault, [path.resolve(vault.path)], { isRunning: () => false });
+    assert.equal(status.status, 'unknown');
+    assert.match(status.reason, /not running/i);
+  });
+
+  it('fails closed when Obsidian.com eval fails or returns non-ok', () => {
+    const mockCommon = {
+      run: (cmd) => {
+        if (isObsCli(cmd)) {
+          return { status: 1, out: 'The CLI is unable to find Obsidian.' };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+      obLinked: () => false,
+    };
+
+    const status = checkDesktopSync(mockCommon, vault, [path.resolve(vault.path)], fastOpts);
+    assert.equal(status.status, 'unknown');
+    assert.throws(
+      () => assertDesktopSyncDisconnected(mockCommon, vault, [path.resolve(vault.path)], fastOpts),
+      /cannot verify desktop Sync is disconnected.*Obsidian CLI eval failed/i
+    );
+  });
+
+  it('assertDesktopSyncDisconnected fails closed when desktop Sync is connected (=> true)', () => {
+    const mockCommon = {
+      run: () => ({ status: 0, out: '=> true' }),
+      obLinked: () => false,
+    };
+
+    assert.throws(
+      () => assertDesktopSyncDisconnected(mockCommon, vault, [path.resolve(vault.path)], fastOpts),
+      /the Obsidian app still syncs this vault.*Settings → Sync → Disconnect/i
+    );
+  });
+
+  it('disconnectDesktopSync returns without calling unsetup when already disconnected (=> false)', async () => {
+    const calls = [];
+    const mockCommon = {
+      run: (cmd, args) => {
+        calls.push([cmd, ...args]);
+        return { status: 0, out: '=> false' };
+      },
+    };
+
+    const res = await disconnectDesktopSync(mockCommon, vault, [path.resolve(vault.path)], fastOpts);
+    assert.deepEqual(res, { status: 'disconnected', disconnectedNow: false });
+    assert.equal(calls.length, 1);
+    assert.match(calls[0][3], /vaultId/);
+  });
+
+  it('disconnectDesktopSync calls unsetup(), re-verifies => false, and does not modify core-plugins.json', async () => {
+    const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-disc-test-'));
+    try {
+      const obsidianDir = path.join(tmpVaultDir, '.obsidian');
+      fs.mkdirSync(obsidianDir, { recursive: true });
+      const corePluginsPath = path.join(obsidianDir, 'core-plugins.json');
+      const initialCorePlugins = `${JSON.stringify({ sync: true }, null, 2)}\n`;
+      fs.writeFileSync(corePluginsPath, initialCorePlugins, 'utf8');
+
+      const testVault = { ...vault, path: tmpVaultDir, folder: path.basename(tmpVaultDir) };
+      let connected = true;
+      const calls = [];
+      const mockCommon = {
+        run: (cmd, args) => {
+          calls.push([cmd, ...args]);
+          if (isObsCli(cmd)) {
+            const codeArg = args.find((a) => a.startsWith('code=')) || '';
+            if (codeArg.includes('unsetup')) {
+              connected = false;
+              return { status: 0, out: '=> false' };
+            }
+            return { status: 0, out: `=> ${connected}` };
+          }
+          return { status: 0, out: 'ok' };
+        },
+        obLinked: () => true,
+      };
+
+      const res = await disconnectDesktopSync(mockCommon, testVault, [path.resolve(tmpVaultDir)], fastOpts);
+      assert.deepEqual(res, { status: 'disconnected', disconnectedNow: true });
+      assert.equal(calls.length, 3); // initial check => true, unsetup => false, re-verify => false
+      assert.match(calls[1][3], /unsetup\(\)/);
+      assert.equal(fs.readFileSync(corePluginsPath, 'utf8'), initialCorePlugins);
+    } finally {
+      fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+    }
+  });
+
+  it('opens closed vault automatically (minimized), disconnects Sync, and re-verifies before syncVault proceeds', async () => {
+    let isOpen = false;
+    let connected = true;
+    let openedViaHelper = false;
+    const calls = [];
+    const mockCommon = {
+      run: (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (isObsCli(cmd)) {
+          if (args[0] === 'version') return { status: 0, out: '1.15.1' };
+          if (!isOpen) return { status: 1, out: 'Vault not open' };
+          const codeArg = args.find((a) => a.startsWith('code=')) || '';
+          if (codeArg.includes('metadataCache.initialized')) {
+            return { status: 0, out: '=> {"init":true,"syncInit":true}' };
+          }
+          if (codeArg.includes('unsetup')) {
+            connected = false;
+            return { status: 0, out: '=> false' };
+          }
+          return { status: 0, out: `=> ${connected}` };
+        }
+        return { status: 0, out: 'ok' };
+      },
+      obLinked: () => true,
+    };
+
+    await assert.doesNotReject(() => syncVault(mockCommon, cfg, vault, '"Notes"', [], {
+      ...fastOpts,
+      openVault: () => {
+        openedViaHelper = true;
+        isOpen = true;
+        return { status: 0, out: '' };
+      },
+    }));
+    assert.equal(openedViaHelper, true);
+    assert.equal(calls.some((c) => c.some((a) => String(a).includes('unsetup()'))), true);
+    assert.equal(calls.some((c) => c[0] === 'ob' && c[1] === 'sync-config'), true);
+  });
+
+  it('fails closed when post-disconnect re-verification still shows => true', async () => {
+    const mockCommon = {
+      run: (cmd, args) => {
+        if (isObsCli(cmd)) {
+          const codeArg = args.find((a) => a.startsWith('code=')) || '';
+          if (codeArg.includes('unsetup')) return { status: 0, out: '=> false' };
+          return { status: 0, out: '=> true' };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+      obLinked: () => true,
+    };
+
+    await assert.rejects(
+      () => disconnectDesktopSync(mockCommon, vault, [path.resolve(vault.path)], fastOpts),
+      /post-disconnect verification failed/i
+    );
+  });
+
+  it('fails closed when disconnect eval throws or returns non-zero', async () => {
+    const mockCommon = {
+      run: (cmd, args) => {
+        if (isObsCli(cmd)) {
+          const codeArg = args.find((a) => a.startsWith('code=')) || '';
+          if (codeArg.includes('unsetup')) return { status: 1, out: 'Error: unsetup failed' };
+          return { status: 0, out: '=> true' };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    };
+
+    await assert.rejects(
+      () => disconnectDesktopSync(mockCommon, vault, [path.resolve(vault.path)], fastOpts),
+      /desktop Sync disconnect failed/i
+    );
+  });
+
+  it('aborts headlessSync before linking when vault cannot be opened/verified', async () => {
+    const calls = [];
+    const mockCommon = {
+      loadConfig: () => cfg,
+      obAccountCheck: () => ({ result: 'ok', out: '"Notes"' }),
+      obLinked: () => false,
+      run: (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (cmd === 'cmd' || cmd === 'open' || cmd === 'xdg-open') return { status: 0, out: '' };
+        return { status: 1, out: 'CLI disabled' };
+      },
+      readJson: () => ({}),
+    };
+
+    await assert.rejects(
+      () => headlessSync(mockCommon, [path.resolve(vault.path)], { ...fastOpts, openVault: () => ({ status: 0, out: '' }) }),
+      /cannot verify desktop Sync is disconnected/i
+    );
+    assert.equal(calls.some((c) => c[0] === 'ob'), false);
+    assert.equal(calls.some((c) => c[0] === 'schtasks' || c[0] === 'taskkill'), false);
+  });
+
+  it('allows syncVault when Obsidian.com eval confirms desktop Sync is disconnected (=> false)', async () => {
+    const calls = [];
+    const mockCommon = {
+      run: (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+        return { status: 0, out: 'ok' };
+      },
+      obLinked: () => true,
+    };
+
+    await assert.doesNotReject(() =>
+      syncVault(mockCommon, cfg, vault, '"Notes"', [path.resolve(vault.path)], fastOpts)
+    );
+    assert.equal(calls.some((c) => c[0] === 'ob' && c[1] === 'sync-config'), true);
+  });
+
+  it('deploys Linter + B1-safe plugins and app.json to a vault AFTER first download', async () => {
+    const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-deploy-test-'));
+    try {
+      const testVault = { ...vault, folder: 'Notes', path: tmpVaultDir };
+      const order = [];
+      const mockCommon = {
+        run: (cmd, args) => {
+          order.push([cmd, ...args]);
+          if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+          return { status: 0, out: 'ok' };
+        },
+        obLinked: () => false,
+      };
+
+      await assert.doesNotReject(() =>
+        syncVault(mockCommon, cfg, testVault, '"Notes"', [path.resolve(tmpVaultDir)], {
+          timeoutMs: 20,
+          pollMs: 1,
+          sleep: async () => {},
+          isRunning: () => true,
+          skipWin32Minimize: true,
+        })
+      );
+
+      // Verify first download happened before plugin deployment completed
+      assert.equal(order.some((c) => c[0] === 'ob' && c[1] === 'sync'), true);
+      // Canonical Linter rules are deployed; the Linter bundle itself is installed by Obsidian.
+      assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'obsidian-linter', 'data.json')), true);
+      assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'obsidian-custom-attachment-location', 'data.json')), true);
+      assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'advanced-rename-and-delete-handler', 'data.json')), true);
+      assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'notebook-navigator', 'main.js')), true);
+    } finally {
+      fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+    }
+  });
+
+  it('syncVault resolves the E2EE password from OBSIDIAN_E2EE_<FOLDER> only when linking', async () => {
+    const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-e2ee-test-'));
+    try {
+      const testVault = { ...vault, folder: 'my-vault', remoteVault: 'Notes', path: tmpVaultDir };
+      const calls = [];
+      const mockCommon = {
+        run: (cmd, args) => {
+          calls.push([cmd, ...args]);
+          if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+          return { status: 0, out: 'ok' };
+        },
+        obLinked: () => false,
+      };
+      const secrets = createSecrets({
+        env: { OBSIDIAN_E2EE_MY_VAULT: 'op://vault/item/password' },
+        opRead: (ref) => (ref === 'op://vault/item/password' ? 'e2ee-pass' : null),
+      });
+
+      await assert.doesNotReject(() =>
+        syncVault(mockCommon, cfg, testVault, '"Notes"', [path.resolve(tmpVaultDir)], {
+          ...fastOpts,
+          secrets,
+        })
+      );
+      const setupCall = calls.find((c) => c[0] === 'ob' && c[1] === 'sync-setup');
+      assert.ok(setupCall, 'ob sync-setup must be called');
+      assert.ok(setupCall.includes('e2ee-pass'), 'resolved E2EE password must be passed to sync-setup');
+    } finally {
+      fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+    }
+  });
+
+  it('syncVault fails (without linking) when a configured E2EE reference cannot be resolved', async () => {
+    const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-e2ee-fail-test-'));
+    try {
+      const testVault = { ...vault, folder: 'my-vault', remoteVault: 'Notes', path: tmpVaultDir };
+      const calls = [];
+      const mockCommon = {
+        run: (cmd, args) => {
+          calls.push([cmd, ...args]);
+          if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+          return { status: 0, out: 'ok' };
+        },
+        obLinked: () => false,
+      };
+      const secrets = createSecrets({
+        env: { OBSIDIAN_E2EE_MY_VAULT: 'op://vault/item/password' },
+        opRead: () => null,
+      });
+
+      await syncVault(mockCommon, cfg, testVault, '"Notes"', [path.resolve(tmpVaultDir)], {
+        ...fastOpts,
+        secrets,
+      });
+      assert.equal(calls.some((c) => c[0] === 'ob' && c[1] === 'sync-setup'), false);
+    } finally {
+      fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('setup-machine.cjs desktop role and hook verification', () => {
+  it('resolveMachineRole defaults to desktop on Windows/macOS and headless on GUI-less Linux', () => {
+    assert.equal(common.resolveMachineRole({ role: 'auto' }, { platform: 'win32', env: {}, local: {} }), 'desktop');
+    assert.equal(common.resolveMachineRole({ role: 'auto' }, { platform: 'darwin', env: {}, local: {} }), 'desktop');
+    assert.equal(common.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: {}, local: {} }), 'headless');
+    assert.equal(common.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: { DISPLAY: ':0' }, local: {} }), 'desktop');
+    assert.equal(common.resolveMachineRole({ role: 'auto' }, { platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: 'headless' }, local: {} }), 'headless');
+    assert.equal(common.resolveMachineRole({ role: 'auto' }, { role: 'headless', platform: 'win32', env: {}, local: {} }), 'headless');
+  });
+
+  it('legacy repo-local Claude hook cleanup is gone', () => {
+    const setupMachine = require('./setup-machine.cjs');
+    assert.equal(setupMachine.cleanupLegacyRepoClaudeHook, undefined);
+  });
+
+  it('desktopSync refuses when ob is linked for any configured vault', async () => {
+    const vault = { folder: 'Notes', remoteVault: 'Notes', path: path.resolve('C:\\Users\\user\\Obsidian\\Notes') };
+    const mockCommon = {
+      loadConfig: () => ({ rootPath: path.resolve('C:\\Users\\user\\Obsidian'), vaults: [vault] }),
+      obLinked: () => true,
+    };
+    await assert.rejects(
+      () => desktopSync(mockCommon, [vault.path], { skipPluginDeploy: true }),
+      /Desktop role refuses to proceed while `ob` Headless Sync is linked/i
+    );
+  });
+
+  it('desktopSync verifies CLI Sync status on desktop role', async () => {
+    const calls = [];
+    const vault = { folder: 'Notes', remoteVault: 'Notes', path: path.resolve('C:\\Users\\user\\Obsidian\\Notes') };
+    const mockCommon = {
+      loadConfig: () => ({ rootPath: path.resolve('C:\\Users\\user\\Obsidian'), vaults: [vault] }),
+      obLinked: () => false,
+      run: (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (cmd.includes('Obsidian')) {
+          return { status: 0, out: '=> {"connected":true,"vaultName":"Notes"}' };
+        }
+        return { status: 0, out: 'ok' };
+      },
+    };
+
+    await assert.doesNotReject(() => desktopSync(mockCommon, [vault.path], {
+      check: false,
+      cliCmd: 'C:\\Fake\\Obsidian.com',
+      obsJson: { cli: true, vaults: { id1: { path: vault.path, open: true } } },
+      skipPluginDeploy: true,
+      isRunning: () => true,
+      skipWin32Minimize: true,
+    }));
+
+    assert.equal(calls.some((c) => c[0].includes('Obsidian') && c.includes('vault=Notes')), true);
+  });
+
+  it('isAbsoluteHookCommand rejects bare mise or $CLAUDE_PROJECT_DIR and accepts absolute paths', () => {
+    assert.equal(isAbsoluteHookCommand('mise -C "$CLAUDE_PROJECT_DIR" exec -- node lint.cjs --hook'), false);
+    assert.equal(isAbsoluteHookCommand('"C:/Program Files/WinGet/Packages/mise/mise.exe" -C "C:/Users/user/obsidian-vault-tools" exec -- node "C:/Users/user/obsidian-vault-tools/scripts/obsidian-linter/obsidian-lint.cjs" --hook'), true);
+  });
+
+  it('testHookCommandOnScratchNote executes hook on a scratch note and confirms linting occurred', () => {
+    const obsLintPath = path.join(__dirname, 'obsidian-linter', 'obsidian-lint.cjs').replace(/\\/g, '/');
+    const nodeExe = process.execPath.replace(/\\/g, '/');
+    const hookEntry = {
+      command: `"${nodeExe}" "${obsLintPath}" --hook`,
+    };
+    const fakePluginDir = path.join(__dirname, 'obsidian-linter', 'fixtures', 'fake-linter');
+    const res = testHookCommandOnScratchNote(hookEntry, { pluginSourceDir: fakePluginDir });
+    assert.equal(res.ok, true, res.reason);
+  });
+});

@@ -1,0 +1,28 @@
+{
+  "role": "auto",
+  "root": "~/Obsidian",
+  "deviceName": "{hostname} (headless)",
+  "defaults": {
+    "mode": "bidirectional",
+    "conflictStrategy": "merge",
+    "fileTypes": [
+      "image",
+      "audio",
+      "video",
+      "pdf",
+      "unsupported"
+    ],
+    "configs": [
+      "app",
+      "appearance",
+      "appearance-data",
+      "hotkey",
+      "core-plugin",
+      "core-plugin-data",
+      "community-plugin",
+      "community-plugin-data"
+    ],
+    "excludedFolders": []
+  },
+  "vaults": []
+}

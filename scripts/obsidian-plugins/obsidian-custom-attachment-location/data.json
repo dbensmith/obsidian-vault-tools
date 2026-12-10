@@ -1,0 +1,10 @@
+{
+  "shouldFollowObsidianAttachmentLocation": false,
+  "attachmentFolderPath": "./attachments/{{noteFileName}}",
+  "generatedAttachmentFileName": "file-{{date:{momentJsFormat:'YYYYMMDDHHmmssSSS'}}}",
+  "attachmentRenameMode": "Only pasted images",
+  "shouldCollectAttachmentsAutomatically": false,
+  "orphanAttachmentScanMode": "None",
+  "moveAttachmentToProperFolderUsedByMultipleNotesMode": "CopyAll",
+  "renameAttachmentsCreatedByOtherPluginsMode": "None"
+}
