@@ -5,8 +5,20 @@ node = "26"
 "npm:obsidian-headless" = "0.0.14"
 
 [tasks.setup]
-description = "Per-machine setup: linter deps, agent-hook check, and Sync/plugin deployment for this machine's role"
+description = "Per-machine setup: seed missing local config from 1Password (one op call), git hooks path, linter deps, agent-hook check, and Sync/plugin deployment for this machine's role"
 run = "node {{ config_root }}/scripts/setup-machine.cjs"
+
+[tasks."config:init"]
+description = "Seed gitignored local config (secrets.env.tpl, sync.config.local.json) from 1Password with exactly one op item list call; extra args: --force, --dry-run, --from-json <file>"
+run = "node {{ config_root }}/scripts/config-init.cjs"
+
+[tasks."config:check"]
+description = "Verify local config files exist and parse, and every secret reference resolves (one op run process; names only, never values)"
+run = "node {{ config_root }}/scripts/config-check.cjs"
+
+[tasks.check]
+description = "All tests + PII guard + node --check on every .cjs file (the CI gate)"
+run = "node {{ config_root }}/scripts/check.cjs"
 
 [tasks."setup:check"]
 description = "Check per-machine setup without changing anything (exit 1 on drift)"
@@ -51,3 +63,11 @@ run = "node {{ config_root }}/scripts/headless/lint-then-sync.cjs"
 [tasks."sync:headless:dry"]
 description = "Headless only: lint check of changed notes, no sync"
 run = "node {{ config_root }}/scripts/headless/lint-then-sync.cjs --dry-run"
+
+[tasks."github:protect"]
+description = "Apply the main branch ruleset (.github/rulesets/main.json) to this GitHub repository via gh CLI"
+run = "node {{ config_root }}/scripts/github/ruleset.cjs apply"
+
+[tasks."github:protect:check"]
+description = "Check the main branch ruleset on GitHub against .github/rulesets/main.json without changing anything (exit 1 on drift)"
+run = "node {{ config_root }}/scripts/github/ruleset.cjs check"

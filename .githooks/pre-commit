@@ -1,0 +1,6 @@
+#!/bin/sh
+# Pre-commit PII guard: scan staged blobs only (see scripts/pii-guard.cjs).
+# Enabled per-repo by `mise run setup`, which sets core.hooksPath to
+# .githooks when it is not already set.
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 1
+exec node "$ROOT/scripts/pii-guard.cjs" --staged

@@ -18,7 +18,31 @@ const {
   headlessSync,
 } = require('./setup-machine.cjs');
 const common = require('./obsidian-sync/common.cjs');
-const { createSecrets } = require('./lib/secrets.cjs');
+const { createSecrets, parseSecretsTemplate } = require('./lib/secrets.cjs');
+const {
+  ensureGitHooksPath,
+  ensureLocalConfig,
+  resolveE2eeBatch,
+} = require('./setup-machine.cjs');
+
+// Fake one-process `op run` batch runner for secrets tests: resolves the
+// references in the temp env file from a table, helper-JSON shaped.
+function fakeRunBatch(table, calls) {
+  return (tmpFile, names) => {
+    if (calls) calls.push({ tmpFile, names: [...names] });
+    const parsed = parseSecretsTemplate(fs.readFileSync(tmpFile, 'utf8'));
+    const out = {};
+    for (const n of names) out[n] = table[parsed[n]] === undefined ? null : table[parsed[n]];
+    return { status: 0, out: JSON.stringify(out) };
+  };
+}
+
+function captureSteps(fn) {
+  const lines = [];
+  const orig = console.log;
+  console.log = (m) => lines.push(String(m));
+  try { return { result: fn(), lines }; } finally { console.log = orig; }
+}
 const isObsCli = (cmd) => /(?:^|[/\\])Obsidian\.com$/i.test(cmd) || /(?:^|[/\\])obsidian$/i.test(cmd);
 
 describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
@@ -324,8 +348,8 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
         obLinked: () => false,
       };
       const secrets = createSecrets({
-        env: { OBSIDIAN_E2EE_MY_VAULT: 'op://vault/item/password' },
-        opRead: (ref) => (ref === 'op://vault/item/password' ? 'e2ee-pass' : null),
+        env: { OBSIDIAN_E2EE_MY_VAULT: 'op://<vault>/<item>/password' },
+        runBatch: fakeRunBatch({ 'op://<vault>/<item>/password': 'e2ee-pass' }),
       });
 
       await assert.doesNotReject(() =>
@@ -356,8 +380,8 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
         obLinked: () => false,
       };
       const secrets = createSecrets({
-        env: { OBSIDIAN_E2EE_MY_VAULT: 'op://vault/item/password' },
-        opRead: () => null,
+        env: { OBSIDIAN_E2EE_MY_VAULT: 'op://<vault>/<item>/password' },
+        runBatch: () => ({ status: 0, out: JSON.stringify({ OBSIDIAN_E2EE_MY_VAULT: null }) }),
       });
 
       await syncVault(mockCommon, cfg, testVault, '"Notes"', [path.resolve(tmpVaultDir)], {
@@ -610,5 +634,168 @@ describe('setup-machine.cjs sync settings safety (plugin settings must keep sync
     const tracked = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'sync.config.json'), 'utf8'));
     assert.ok(tracked.defaults.configs.includes('community-plugin'));
     assert.ok(tracked.defaults.configs.includes('community-plugin-data'));
+  });
+});
+
+describe('setup-machine.cjs batched E2EE resolution (one op process per batch)', () => {
+  const vaultA = { folder: 'Notes', remoteVault: 'Notes', path: path.resolve('C:\\Users\\user\\Obsidian\\Notes') };
+  const vaultB = { folder: 'Work', remoteVault: 'Work', path: path.resolve('C:\\Users\\user\\Obsidian\\Work') };
+  const refs = {
+    OBSIDIAN_E2EE_NOTES: 'op://<vault>/<item-notes>/password',
+    OBSIDIAN_E2EE_WORK: 'op://<vault>/<item-work>/password',
+  };
+
+  it('resolveE2eeBatch resolves every vault in one runner call', () => {
+    const calls = [];
+    const secrets = createSecrets({
+      env: { ...refs },
+      runBatch: fakeRunBatch({
+        [refs.OBSIDIAN_E2EE_NOTES]: 'pass-notes',
+        [refs.OBSIDIAN_E2EE_WORK]: 'pass-work',
+      }, calls),
+    });
+    const out = resolveE2eeBatch({}, [vaultA, vaultB], { secrets });
+    assert.deepEqual(out, { OBSIDIAN_E2EE_NOTES: 'pass-notes', OBSIDIAN_E2EE_WORK: 'pass-work' });
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].names, ['OBSIDIAN_E2EE_NOTES', 'OBSIDIAN_E2EE_WORK']);
+    assert.equal(fs.existsSync(calls[0].tmpFile), false, 'temp env file must be removed');
+  });
+
+  it('headlessSync resolves all linking passwords in one batch before the linking loop', async () => {
+    const tmpA = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-batch-a-'));
+    const tmpB = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-batch-b-'));
+    try {
+      const sync = {
+        mode: 'bidirectional',
+        conflictStrategy: 'merge',
+        fileTypes: ['image'],
+        configs: ['app'],
+        excludedFolders: [],
+      };
+      const vaults = [
+        { ...vaultA, path: tmpA, sync },
+        { ...vaultB, path: tmpB, sync },
+      ];
+      const cfg2 = { rootPath: tmpA, deviceName: 'test-host', vaults, defaults: {} };
+      const events = [];
+      const mockCommon = {
+        loadConfig: () => cfg2,
+        obAccountCheck: () => ({ result: 'ok', out: '"Notes" "Work"' }),
+        obLinked: () => false,
+        run: (cmd, args) => {
+          if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+          events.push(`ob:${args[0]}:${args.includes('pass-notes') || args.includes('pass-work') ? 'with-e2ee' : 'plain'}`);
+          return { status: 0, out: 'ok' };
+        },
+        readJson: () => ({}),
+      };
+      const batchCalls = [];
+      const secrets = createSecrets({
+        env: { ...refs },
+        runBatch: (tmpFile, names) => {
+          batchCalls.push([...names]);
+          events.push('batch');
+          return fakeRunBatch({
+            [refs.OBSIDIAN_E2EE_NOTES]: 'pass-notes',
+            [refs.OBSIDIAN_E2EE_WORK]: 'pass-work',
+          })(tmpFile, names);
+        },
+      });
+      await headlessSync(mockCommon, [path.resolve(tmpA), path.resolve(tmpB)], {
+        timeoutMs: 20,
+        pollMs: 1,
+        sleep: async () => {},
+        isRunning: () => true,
+        skipWin32Minimize: true,
+        skipPluginDeploy: true,
+        skipSystemdTimer: true,
+        secrets,
+      });
+      assert.equal(batchCalls.length, 1, 'exactly one batch for all vaults needing linking');
+      assert.deepEqual(batchCalls[0], ['OBSIDIAN_E2EE_NOTES', 'OBSIDIAN_E2EE_WORK']);
+      const batchIdx = events.indexOf('batch');
+      const firstLinkIdx = events.indexOf('ob:sync-setup:with-e2ee');
+      assert.ok(batchIdx !== -1 && firstLinkIdx !== -1 && batchIdx < firstLinkIdx, `batch must precede linking: ${events.join(',')}`);
+      assert.equal(events.filter((e) => e === 'ob:sync-setup:with-e2ee').length, 2, 'both vaults link with their batch-resolved password');
+    } finally {
+      fs.rmSync(tmpA, { recursive: true, force: true });
+      fs.rmSync(tmpB, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('setup-machine.cjs local config seeding and git hooks path', () => {
+  it('ensureLocalConfig --check reports missing local config as drift and creates nothing', () => {
+    let initCalls = 0;
+    const { result, lines } = captureSteps(() => ensureLocalConfig({
+      check: true,
+      secretsPath: path.join(os.tmpdir(), 'definitely-missing-secrets.env.tpl'),
+      localConfigPath: path.join(os.tmpdir(), 'definitely-missing-sync.json'),
+      configInit: () => { initCalls++; },
+    }));
+    assert.equal(result.status, 'drift');
+    assert.equal(result.missing.length, 2);
+    assert.equal(initCalls, 0, 'check mode must never seed local config');
+    assert.match(lines.join('\n'), /Local config.*DRIFT|DRIFT.*Local config/);
+  });
+
+  it('ensureLocalConfig seeds missing files once (outside check mode) and is ok when present', () => {
+    let initCalls = 0;
+    const fakeInit = () => { initCalls++; return { written: ['x'] }; };
+    const missing = { secretsPath: '/no/such/secrets.env.tpl', localConfigPath: '/no/such/sync.json' };
+    const seeded = captureSteps(() => ensureLocalConfig({ check: false, ...missing, configInit: fakeInit }));
+    assert.equal(seeded.result.status, 'changed');
+    assert.equal(initCalls, 1);
+    const present = captureSteps(() => ensureLocalConfig({
+      check: false,
+      existsSync: () => true,
+      ...missing,
+      configInit: fakeInit,
+    }));
+    assert.equal(present.result.status, 'ok');
+    assert.equal(initCalls, 1, 'no seeding when both files exist');
+  });
+
+  it('ensureGitHooksPath sets core.hooksPath only when unset', () => {
+    const calls = [];
+    const runGit = (args) => {
+      calls.push([...args]);
+      if (args[1] === '--get') return { status: 1, out: '' };
+      return { status: 0, out: '' };
+    };
+    const res = captureSteps(() => ensureGitHooksPath({ check: false, runGit }));
+    assert.equal(res.result.status, 'changed');
+    assert.deepEqual(calls, [
+      ['config', '--get', 'core.hooksPath'],
+      ['config', 'core.hooksPath', '.githooks'],
+    ]);
+  });
+
+  it('ensureGitHooksPath leaves an existing value unchanged and reports drift in check mode', () => {
+    const calls = [];
+    const runSet = (args) => {
+      calls.push([...args]);
+      if (args[1] === '--get') return { status: 0, out: 'C:/some/other/hooks' };
+      return { status: 0, out: '' };
+    };
+    const existing = captureSteps(() => ensureGitHooksPath({ check: false, runGit: runSet }));
+    assert.equal(existing.result.status, 'ok');
+    assert.equal(existing.result.hooksPath, 'C:/some/other/hooks');
+    assert.deepEqual(calls, [['config', '--get', 'core.hooksPath']], 'never overwrite an existing hooksPath');
+
+    const driftCalls = [];
+    const runUnset = (args) => { driftCalls.push([...args]); return { status: 1, out: '' }; };
+    const drift = captureSteps(() => ensureGitHooksPath({ check: true, runGit: runUnset }));
+    assert.equal(drift.result.status, 'drift');
+    assert.deepEqual(driftCalls, [['config', '--get', 'core.hooksPath']], 'check mode must not write git config');
+  });
+
+  it('setup usage documents the new-machine flow and headless op signing', () => {
+    const { usage } = require('./setup-machine.cjs');
+    const text = usage();
+    assert.match(text, /mise run config:init/);
+    assert.match(text, /mise run setup:check/);
+    assert.match(text, /OP_SERVICE_ACCOUNT_TOKEN/);
+    assert.match(text, /one `op.*\\process|single `op` process|one batch/i);
   });
 });

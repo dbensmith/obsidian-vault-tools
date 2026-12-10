@@ -343,7 +343,7 @@ describe('lint-then-sync run', () => {
       const stateFile = path.join(stateDir, 'lint-then-sync-state.json');
       fs.writeFileSync(stateFile, JSON.stringify({ vaults: { Notes: T0 } }), 'utf8');
 
-      const ob = fakeOb({ status: 3, out: 'ob failed token=sync-secret-123 ref op://vault/item/password' });
+      const ob = fakeOb({ status: 3, out: 'ob failed token=sync-secret-123 ref op://<vault>/<item>/password' });
       const logs = collector();
       const res = await runLintThenSync({
         cfg: { vaults: [vault] },

@@ -29,11 +29,12 @@ function loadConfig(opts = {}) {
 }
 
 function makeSecrets(deps = {}) {
-  if (deps.secrets && typeof deps.secrets.getSecret === 'function') return deps.secrets;
-  if (typeof deps.getSecret === 'function') {
+  if (deps.secrets && (typeof deps.secrets.getSecret === 'function' || typeof deps.secrets.resolveBatch === 'function')) return deps.secrets;
+  if (typeof deps.getSecret === 'function' || typeof deps.resolveBatch === 'function') {
     return {
-      getSecret: (name) => deps.getSecret(name),
+      getSecret: typeof deps.getSecret === 'function' ? (name) => deps.getSecret(name) : undefined,
       getSecretRef: typeof deps.getSecretRef === 'function' ? (name) => deps.getSecretRef(name) : undefined,
+      resolveBatch: typeof deps.resolveBatch === 'function' ? (names) => deps.resolveBatch(names) : undefined,
     };
   }
   return secretsLib.createSecrets({
@@ -41,9 +42,22 @@ function makeSecrets(deps = {}) {
     templatePath: deps.templatePath,
     template: deps.template,
     templateText: deps.templateText,
-    opRead: deps.opRead,
-    run: deps.runOp,
+    runBatch: deps.runBatch,
+    opRun: deps.opRun || deps.runOp,
   });
+}
+
+// Resolve a batch of secret names with at most one `op` process (see
+// scripts/lib/secrets.cjs). Plain environment values skip `op` entirely.
+function resolveBatch(names, deps = {}) {
+  const secrets = makeSecrets(deps);
+  if (typeof secrets.resolveBatch === 'function') return secrets.resolveBatch(names);
+  const out = {};
+  for (const name of names || []) {
+    const value = typeof secrets.getSecret === 'function' ? secrets.getSecret(name) : null;
+    out[name] = value === undefined || value === null || value === '' ? null : String(value);
+  }
+  return out;
 }
 
 // Resolve machine role: 'desktop' (Obsidian app + CLI) vs 'headless' (ob supervisor/watchdog).
@@ -96,12 +110,6 @@ function run(cmd, args, opts = {}) {
   return { status: r.error ? -1 : r.status, out: `${r.stdout || ''}${r.stderr || ''}`.trim(), error: r.error };
 }
 
-// Resolve an op:// reference. Returns null when unset or 1Password is unavailable/locked.
-function opRead(ref) {
-  if (!ref) return null;
-  return secretsLib.defaultOpRead(ref, { run: (cmd, args, o) => run(cmd, args, o) });
-}
-
 // Account access: 'ok' (with the remote vault list in `out`), 'offline', or 'auth'.
 const NETWORK = /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|network|getaddrinfo|socket hang up/i;
 function obAccountCheck() {
@@ -120,33 +128,66 @@ function redactSecrets(text, secrets) {
 }
 
 // Sign in to Obsidian Headless. Secrets come from scripts/lib/secrets.cjs:
-// already-resolved environment values are used directly, op:// references are
-// resolved with `op read` only when needed here. The MFA code is resolved
-// immediately before the `ob login` call and is never cached.
+// OBSIDIAN_EMAIL, OBSIDIAN_PASSWORD and OBSIDIAN_MFA are resolved in ONE
+// batch (one `op` process; plain environment values skip it entirely)
+// immediately before the `ob login` call, and are never cached. If login
+// fails with an MFA/code error, retry ONCE with a fresh batch — the code may
+// have expired at the 30-second boundary while the first attempt ran.
+const LOGIN_SECRET_NAMES = ['OBSIDIAN_EMAIL', 'OBSIDIAN_PASSWORD', 'OBSIDIAN_MFA'];
+const MFA_ERROR_RE = /mfa|one[- ]?time (password|code)|verification code|invalid code|code (has )?(expired|invalid)|totp|two[- ]factor/i;
+
+function isMfaError(text) {
+  return MFA_ERROR_RE.test(String(text == null ? '' : text));
+}
+
+function resolveLoginBatch(secrets) {
+  if (typeof secrets.resolveBatch === 'function') return secrets.resolveBatch(LOGIN_SECRET_NAMES);
+  const out = {};
+  for (const name of LOGIN_SECRET_NAMES) {
+    const value = typeof secrets.getSecret === 'function' ? secrets.getSecret(name) : null;
+    out[name] = value === undefined || value === null || value === '' ? null : String(value);
+  }
+  return out;
+}
+
 function obLogin(cfg, deps = {}) {
   const secrets = makeSecrets(deps);
   const runCmd = deps.run || run;
-  const email = secrets.getSecret('OBSIDIAN_EMAIL');
-  const password = secrets.getSecret('OBSIDIAN_PASSWORD');
-  if (!email || !password) {
-    return { ok: false, detail: 'OBSIDIAN_EMAIL / OBSIDIAN_PASSWORD not set (see config/secrets.env.tpl.example)' };
+  const secretValues = [];
+  let lastDetail = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let batch;
+    try {
+      batch = resolveLoginBatch(secrets) || {};
+    } catch {
+      return { ok: false, detail: 'could not resolve OBSIDIAN_EMAIL / OBSIDIAN_PASSWORD / OBSIDIAN_MFA from 1Password (locked, or `op` not signed in)' };
+    }
+    const email = batch.OBSIDIAN_EMAIL || null;
+    const password = batch.OBSIDIAN_PASSWORD || null;
+    const mfa = batch.OBSIDIAN_MFA || null;
+    for (const v of [email, password, mfa]) {
+      if (v && !secretValues.includes(v)) secretValues.push(v);
+    }
+    if (!email || !password) {
+      return { ok: false, detail: 'OBSIDIAN_EMAIL / OBSIDIAN_PASSWORD not set (see config/secrets.env.tpl.example)' };
+    }
+    const args = ['login', '--email', email, '--password', password];
+    if (mfa) args.push('--mfa', mfa);
+    let r;
+    try {
+      r = runCmd('ob', args, { timeout: 60000 }) || {};
+    } catch (err) {
+      lastDetail = redactSecrets(err && err.message ? err.message : String(err), secretValues).slice(0, 300);
+      if (attempt === 0 && mfa && isMfaError(lastDetail)) continue;
+      return { ok: false, detail: lastDetail };
+    }
+    if (r.status === 0) return { ok: true, detail: 'signed in' };
+    const out = `${r.out || ''}${r.stdout || ''}${r.stderr || ''}`;
+    lastDetail = redactSecrets(out, secretValues).slice(0, 300);
+    if (attempt === 0 && mfa && isMfaError(out)) continue;
+    return { ok: false, detail: lastDetail };
   }
-  const args = ['login', '--email', email, '--password', password];
-  const mfa = secrets.getSecret('OBSIDIAN_MFA');
-  if (mfa) args.push('--mfa', mfa);
-  const secretValues = [email, password, mfa];
-  try {
-    const r = runCmd('ob', args, { timeout: 60000 });
-    return {
-      ok: r.status === 0,
-      detail: r.status === 0 ? 'signed in' : redactSecrets(r.out, secretValues).slice(0, 300),
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      detail: redactSecrets(err && err.message ? err.message : String(err), secretValues).slice(0, 300),
-    };
-  }
+  return { ok: false, detail: lastDetail };
 }
 
 const defaultSecrets = secretsLib.createSecrets();
@@ -174,7 +215,9 @@ module.exports = {
   resolveMachineRole,
   resolveAbsoluteToolPaths,
   run,
-  opRead,
+  resolveSecretsBatch: resolveBatch,
+  LOGIN_SECRET_NAMES,
+  isMfaError,
   obAccountCheck,
   obLinked,
   obLogin,

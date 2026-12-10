@@ -66,7 +66,7 @@ describe('config merge (tracked + local)', () => {
 
   it('drops legacy secrets / e2eePassword keys from merged config', () => {
     const merged = mergeConfig({ ...tracked, secrets: { x: 'y' } }, {
-      vaults: [{ folder: 'Notes', remoteVault: 'Notes', e2eePassword: 'op://vault/item/password' }],
+      vaults: [{ folder: 'Notes', remoteVault: 'Notes', e2eePassword: 'op://<vault>/<item>/password' }],
     });
     assert.equal(merged.secrets, undefined);
     assert.equal(merged.vaults[0].e2eePassword, undefined);

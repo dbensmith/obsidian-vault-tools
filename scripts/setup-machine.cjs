@@ -27,6 +27,11 @@
 //                                message when systemd is not running; warns (never
 //                                sudo) when user lingering is off
 //
+// Before the role steps: seed missing local config (config/secrets.env.tpl +
+// config/sync.config.local.json) via scripts/config-init.cjs with exactly one
+// `op item list` call (--check only reports it as drift), and point this
+// repo's core.hooksPath at .githooks when unset (reported, never overwritten).
+//
 // Flags: --role desktop|headless   override auto-detected machine role
 //        --harness claude,agy,opencode
 //                                 only install hooks for these harnesses (forces them
@@ -81,6 +86,75 @@ function ensureFile(file, content, checkOnly = CHECK) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, content);
   return 'changed';
+}
+
+// 0a. Local personal config (gitignored): config/secrets.env.tpl and
+// config/sync.config.local.json. On a freshly cloned machine both are
+// missing; `setup` (not --check) seeds them first via the config:init logic
+// in scripts/config-init.cjs (exactly one `op item list` process).
+// `setup:check` reports missing files as drift and never creates them.
+function ensureLocalConfig(opts = {}) {
+  const checkOnly = opts.check ?? opts.checkOnly ?? CHECK;
+  const exists = opts.existsSync || fs.existsSync;
+  const secretsFile = opts.secretsPath || opts.secretsFile || secretsLib.TEMPLATE_FILE;
+  const localFile = opts.localConfigPath || opts.localConfigFile || configLib.LOCAL_CONFIG_FILE;
+  const missing = [];
+  if (!exists(secretsFile)) missing.push(path.relative(REPO_ROOT, secretsFile).split(path.sep).join('/'));
+  if (!exists(localFile)) missing.push(path.relative(REPO_ROOT, localFile).split(path.sep).join('/'));
+  if (missing.length === 0) {
+    step('Local config', 'ok', 'config/secrets.env.tpl and config/sync.config.local.json present');
+    return { status: 'ok', missing };
+  }
+  if (checkOnly) {
+    step('Local config', 'drift', `missing ${missing.join(', ')} — run \`mise run config:init\` (setup --check never creates local config)`);
+    return { status: 'drift', missing };
+  }
+  const runInit = opts.configInit || opts.initLocalConfig
+    || (() => require('./config-init.cjs').runConfigInit({ ...opts, check: undefined, checkOnly: undefined }));
+  try {
+    const result = runInit();
+    step('Local config', 'changed', `seeded missing ${missing.join(', ')} from 1Password (one \`op item list\` call)`);
+    return { status: 'changed', missing, result };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    step('Local config', 'fail', msg);
+    throw err;
+  }
+}
+
+// 0b. Repo-local pre-commit hook (.githooks/pre-commit runs the PII guard on
+// staged blobs). Point core.hooksPath at .githooks for THIS repo only, and
+// only when it is not already set — an existing value is reported and left
+// unchanged. --check reports drift instead of writing.
+function ensureGitHooksPath(opts = {}) {
+  const checkOnly = opts.check ?? opts.checkOnly ?? CHECK;
+  const repoRoot = opts.repoRoot || REPO_ROOT;
+  const runFn = opts.runGit || opts.run || ((args) => {
+    const r = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8', timeout: 60000, windowsHide: true });
+    return { status: r.error ? -1 : r.status, out: `${r.stdout || ''}${r.stderr || ''}`.trim(), error: r.error };
+  });
+  const get = runFn(['config', '--get', 'core.hooksPath']) || {};
+  if (get.error) {
+    const msg = get.error && get.error.message ? get.error.message : String(get.error);
+    step('Git pre-commit hook', 'fail', `could not read core.hooksPath: ${msg}`);
+    return { status: 'fail', hooksPath: '', changed: false };
+  }
+  const current = get.status === 0 ? String(get.out || '').trim().split(/\r?\n/)[0].trim() : '';
+  if (current) {
+    step('Git pre-commit hook', 'ok', `core.hooksPath already set to ${current} (left unchanged)`);
+    return { status: 'ok', hooksPath: current, changed: false };
+  }
+  if (checkOnly) {
+    step('Git pre-commit hook', 'drift', 'core.hooksPath is not set — run `mise run setup` to point it at .githooks');
+    return { status: 'drift', hooksPath: '', changed: false };
+  }
+  const set = runFn(['config', 'core.hooksPath', '.githooks']) || {};
+  if (set.status !== 0) {
+    step('Git pre-commit hook', 'fail', `could not set core.hooksPath: ${String(set.out || '').trim().slice(0, 200) || 'git config failed'}`);
+    return { status: 'fail', hooksPath: '', changed: false };
+  }
+  step('Git pre-commit hook', 'changed', 'set core.hooksPath to .githooks for this repo');
+  return { status: 'changed', hooksPath: '.githooks', changed: true };
 }
 
 // 1. Linter fallback deps ------------------------------------------------------------------------
@@ -438,21 +512,72 @@ function deployPluginsForVault(v, opts = {}) {
 }
 
 // Secrets (scripts/lib/secrets.cjs): values come from the environment or
-// config/secrets.env.tpl, resolved with `op read` only when needed. A vault's
-// E2EE password lives in OBSIDIAN_E2EE_<FOLDER>; printing the env var name is
-// fine, printing its value or reference is not.
+// config/secrets.env.tpl, resolved in batches with at most one `op` process
+// per batch (see resolveBatch there). A vault's E2EE password lives in
+// OBSIDIAN_E2EE_<FOLDER>; printing the env var name is fine, printing its
+// value or reference is not.
+function normalizeSecrets(raw) {
+  if (!raw) return raw;
+  const out = { ...raw };
+  if (typeof out.resolveBatch !== 'function' && typeof out.getSecret === 'function') {
+    out.resolveBatch = (names) => {
+      const result = {};
+      for (const n of names || []) {
+        const v = out.getSecret(n);
+        result[n] = v === undefined || v === null || v === '' ? null : String(v);
+      }
+      return result;
+    };
+  }
+  if (typeof out.getSecret !== 'function' && typeof out.resolveBatch === 'function') {
+    out.getSecret = (n) => {
+      const v = out.resolveBatch([n])[n];
+      return v === undefined || v === null || v === '' ? null : String(v);
+    };
+  }
+  return out;
+}
+
 function secretsFor(c, opts = {}) {
-  if (opts.secrets && typeof opts.secrets.getSecret === 'function') return opts.secrets;
-  if (typeof opts.getSecret === 'function') {
-    return { getSecret: (n) => opts.getSecret(n), getSecretRef: typeof opts.getSecretRef === 'function' ? (n) => opts.getSecretRef(n) : undefined };
+  if (opts.secrets && (typeof opts.secrets.getSecret === 'function' || typeof opts.secrets.resolveBatch === 'function')) {
+    return normalizeSecrets(opts.secrets);
+  }
+  if (typeof opts.getSecret === 'function' || typeof opts.resolveBatch === 'function' || typeof opts.runBatch === 'function') {
+    const hasFakeBatch = typeof opts.runBatch === 'function';
+    const base = hasFakeBatch && typeof opts.getSecret !== 'function'
+      ? secretsLib.createSecrets({
+          env: opts.env,
+          templatePath: opts.templatePath,
+          template: opts.template,
+          templateText: opts.templateText,
+          runBatch: opts.runBatch,
+          opRun: opts.opRun,
+        })
+      : {
+          getSecret: typeof opts.getSecret === 'function' ? (n) => opts.getSecret(n) : undefined,
+          getSecretRef: typeof opts.getSecretRef === 'function' ? (n) => opts.getSecretRef(n) : undefined,
+          resolveBatch: typeof opts.resolveBatch === 'function' ? (names) => opts.resolveBatch(names) : undefined,
+        };
+    return normalizeSecrets(base);
+  }
+  if (c && typeof c.makeSecrets === 'function') {
+    return normalizeSecrets(c.makeSecrets(opts));
   }
   if (c && typeof c.getSecret === 'function') {
-    return { getSecret: (n) => c.getSecret(n), getSecretRef: typeof c.getSecretRef === 'function' ? (n) => c.getSecretRef(n) : undefined };
+    return normalizeSecrets({
+      getSecret: (n) => c.getSecret(n),
+      getSecretRef: typeof c.getSecretRef === 'function' ? (n) => c.getSecretRef(n) : undefined,
+      resolveBatch: typeof c.resolveSecretsBatch === 'function' ? (names) => c.resolveSecretsBatch(names, opts) : undefined,
+    });
   }
-  if (c && typeof c.opRead === 'function') {
-    return secretsLib.createSecrets({ env: opts.env, templatePath: opts.templatePath, opRead: opts.opRead || ((ref) => c.opRead(ref)) });
-  }
-  return secretsLib.createSecrets({ env: opts.env, templatePath: opts.templatePath });
+  return secretsLib.createSecrets({
+    env: opts.env,
+    templatePath: opts.templatePath,
+    template: opts.template,
+    templateText: opts.templateText,
+    runBatch: opts.runBatch,
+    opRun: opts.opRun,
+  });
 }
 
 function e2eeSecretNameFor(v) {
@@ -473,10 +598,44 @@ function resolveE2eePassword(c, v, opts = {}) {
   if (typeof secrets.getSecretRef === 'function') {
     try { ref = secrets.getSecretRef(name); } catch { ref = null; }
   }
+  // A batch resolved once for every vault needing linking (headlessSync)
+  // takes precedence: no further `op` process may be spawned per vault.
+  const preResolved = opts.e2eeResolved || opts.e2eeValues;
+  if (preResolved && Object.prototype.hasOwnProperty.call(preResolved, name)) {
+    const value = preResolved[name] === undefined || preResolved[name] === '' ? null : preResolved[name];
+    const configured = ref !== null && ref !== undefined ? true : Boolean(value);
+    return { name, ref, value: configured ? value : null, configured };
+  }
   const value = secrets.getSecret(name) || null;
   const configured = ref !== null && ref !== undefined ? true : Boolean(value);
   return { name, ref, value, configured };
 }
+
+// Resolve the E2EE passwords for every vault that needs linking in this run
+// in ONE batch (one `op` process), before the linking loop. Names already
+// provided as plain environment values are excluded inside resolveBatch.
+// Returns { <env var name>: <value|null> } keyed by e2eeSecretNameFor(vault).
+// Throws when the batch cannot be resolved — callers fail the vault without
+// linking rather than half-linking with a guessed password of null when a
+// reference is configured (syncVault re-checks `configured` per vault).
+function resolveE2eeBatch(c, vaults, opts = {}) {
+  const secrets = secretsFor(c, opts);
+  const names = [];
+  const byName = {};
+  for (const v of vaults || []) {
+    const name = e2eeSecretNameFor(v);
+    byName[name] = v;
+    if (!names.includes(name)) names.push(name);
+  }
+  if (names.length === 0) return {};
+  if (typeof secrets.resolveBatch !== 'function') {
+    const out = {};
+    for (const name of names) out[name] = secrets.getSecret(name) || null;
+    return out;
+  }
+  return secrets.resolveBatch(names);
+}
+const resolveE2eePasswordsBatch = resolveE2eeBatch;
 
 // Sync settings safety: the .obsidian plugin settings must keep syncing
 // (community-plugin / community-plugin-data in `configs`), because mobile
@@ -735,11 +894,13 @@ async function headlessSync(c = require('./obsidian-sync/common.cjs'), openVault
     const r = c.obLogin(cfg, {
       secrets: opts.secrets,
       getSecret: opts.getSecret,
+      resolveBatch: opts.resolveBatch,
+      runBatch: opts.runBatch,
+      opRun: opts.opRun,
       env: opts.env,
       templatePath: opts.templatePath,
       template: opts.template,
       templateText: opts.templateText,
-      opRead: opts.opRead,
     });
     if (!r.ok) return step('Obsidian sign-in', 'fail', `${r.detail}. Unlock 1Password and re-run.`);
     acct = c.obAccountCheck();
@@ -752,7 +913,24 @@ async function headlessSync(c = require('./obsidian-sync/common.cjs'), openVault
     else await disconnectDesktopSync(c, v, openVaults, opts);
   }
 
-  for (const v of cfg.vaults) await syncVault(c, cfg, v, acct.out, openVaults, opts);
+  // Resolve the E2EE passwords for ALL vaults that need linking in this run
+  // in one batch (one `op` process), before the linking loop — never one
+  // `op` process per vault. Check mode resolves nothing.
+  let e2eeResolved = {};
+  if (!checkOnly) {
+    const toLink = cfg.vaults.filter((v) => acct.out.includes(`"${v.remoteVault}"`) && !c.obLinked(v));
+    if (toLink.length) {
+      try {
+        e2eeResolved = resolveE2eeBatch(c, toLink, opts) || {};
+      } catch {
+        step('E2EE passwords', 'fail', 'could not resolve E2EE passwords from 1Password in one batch (locked, or `op` not signed in) — vaults with a configured E2EE password will not link');
+        e2eeResolved = {};
+        for (const v of toLink) e2eeResolved[e2eeSecretNameFor(v)] = null;
+      }
+    }
+  }
+
+  for (const v of cfg.vaults) await syncVault(c, cfg, v, acct.out, openVaults, { ...opts, e2eeResolved });
 
   // Periodic lint-then-sync timer (headless only). In --check mode this
   // reports drift instead of writing; without systemd it skips cleanly.
@@ -761,12 +939,47 @@ async function headlessSync(c = require('./obsidian-sync/common.cjs'), openVault
   }
 }
 
+function usage() {
+  return [
+    'Usage: node scripts/setup-machine.cjs [--role desktop|headless] [--check] [--no-sync] [--harness <list>]',
+    '',
+    'Per-machine setup. On a freshly cloned machine, missing local config',
+    '(config/secrets.env.tpl, config/sync.config.local.json) is seeded first',
+    'by the config:init logic (exactly one `op item list` process); --check',
+    'reports missing local config as drift and never creates it. Setup also',
+    'points this repo\'s core.hooksPath at .githooks when unset.',
+    '',
+    'New machine: install mise (or run bootstrap.sh / bootstrap.ps1), clone,',
+    '`mise trust`, `mise run config:init`, `mise run config:check`,',
+    '`mise run setup`, `mise run setup:check`.',
+    '',
+    'Headless machines have no 1Password desktop app: `op` there uses',
+    '`op signin` or a service account token (OP_SERVICE_ACCOUNT_TOKEN). The',
+    'one-call-per-batch design still applies — every batch of secrets is',
+    'resolved with a single `op` process.',
+    '',
+    'Flags:',
+    '  --role desktop|headless   machine role (default: auto-detect)',
+    '  --harness a,b,c           only these agent harnesses: claude, agy, opencode',
+    '  --no-sync                 skip Sync & plugin deployment',
+    '  --check                   report drift, change nothing (exit 1 on drift)',
+    '  --help                    show this text',
+  ].join('\n');
+}
+
 if (require.main === module) {
   (async () => {
+    if (process.argv.includes('--help') || process.argv.includes('-h')) {
+      console.log(usage());
+      return;
+    }
     const c = require('./obsidian-sync/common.cjs');
+    console.log(`obsidian-vault-tools: ${REPO_ROOT}${CHECK ? ' (check only)' : ''}`);
+    ensureLocalConfig();
+    ensureGitHooksPath();
     const cfg = c.loadConfig();
     const role = c.resolveMachineRole(cfg, { role: parseRoleFlag() });
-    console.log(`obsidian-vault-tools: ${REPO_ROOT} (role: ${role}${CHECK ? ', check only' : ''})`);
+    console.log(`Role: ${role}`);
     linterDeps();
     verifyAgentHooks();
     if (NO_SYNC) step('Sync', 'skip', '--no-sync');
@@ -822,4 +1035,9 @@ module.exports = {
   secretsFor,
   e2eeSecretNameFor,
   resolveE2eePassword,
+  resolveE2eeBatch,
+  resolveE2eePasswordsBatch,
+  ensureLocalConfig,
+  ensureGitHooksPath,
+  usage,
 };

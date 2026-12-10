@@ -1,5 +1,6 @@
 node_modules/
 *.local.json
+config/pii-guard.local.txt
 *.env.tpl
 !*.env.tpl.example
 mise.local.toml
