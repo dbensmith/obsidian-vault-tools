@@ -528,3 +528,87 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
     assert.equal(res.ok, true, res.reason);
   });
 });
+
+describe('setup-machine.cjs sync settings safety (plugin settings must keep syncing)', () => {
+  const setupMachine = require('./setup-machine.cjs');
+  const baseVault = {
+    folder: 'Notes',
+    remoteVault: 'Notes',
+    path: path.resolve('C:\\Users\\user\\Obsidian\\Notes'),
+    sync: {
+      mode: 'bidirectional',
+      conflictStrategy: 'merge',
+      fileTypes: ['image'],
+      configs: ['app'],
+      excludedFolders: [],
+    },
+  };
+
+  it('findSyncConfigDrift flags effective configs that drop community-plugin(-data)', () => {
+    const cfg = {
+      defaults: { configs: ['app', 'community-plugin', 'community-plugin-data'] },
+      vaults: [baseVault],
+    };
+    const problems = setupMachine.findSyncConfigDrift(cfg);
+    assert.equal(problems.length, 1);
+    assert.equal(problems[0].folder, 'Notes');
+    assert.deepEqual(problems[0].missing, ['community-plugin', 'community-plugin-data']);
+
+    const okCfg = {
+      ...cfg,
+      vaults: [{ ...baseVault, sync: { ...baseVault.sync, configs: ['app', 'community-plugin', 'community-plugin-data'] } }],
+    };
+    assert.deepEqual(setupMachine.findSyncConfigDrift(okCfg), []);
+
+    // No per-vault override: the tracked defaults carry both entries.
+    const defaultsOnly = { defaults: cfg.defaults, vaults: [{ folder: 'Notes', path: baseVault.path, sync: { mode: 'bidirectional' } }] };
+    assert.deepEqual(setupMachine.findSyncConfigDrift(defaultsOnly), []);
+  });
+
+  it('reportSyncConfigDrift emits a DRIFT step in check mode naming the missing entries', () => {
+    const cfg = { defaults: { configs: ['app'] }, vaults: [baseVault] };
+    const lines = [];
+    const originalLog = console.log;
+    console.log = (m) => lines.push(String(m));
+    try {
+      setupMachine.reportSyncConfigDrift(cfg, { check: true });
+    } finally {
+      console.log = originalLog;
+    }
+    const text = lines.join('\n');
+    assert.match(text, /DRIFT/);
+    assert.match(text, /Vault Notes Sync configs/);
+    assert.match(text, /community-plugin, community-plugin-data/);
+  });
+
+  it('applySyncConfig re-adds community-plugin(-data) even when the effective configs drop them', async () => {
+    const calls = [];
+    const cfg = { rootPath: path.resolve('C:\\Users\\user\\Obsidian'), deviceName: 'test-host', vaults: [baseVault] };
+    const mockCommon = {
+      run: (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+        return { status: 0, out: 'ok' };
+      },
+      obLinked: () => true,
+    };
+    await syncVault(mockCommon, cfg, baseVault, '"Notes"', [path.resolve(baseVault.path)], {
+      timeoutMs: 20,
+      pollMs: 1,
+      sleep: async () => {},
+      isRunning: () => true,
+      skipWin32Minimize: true,
+      skipPluginDeploy: true,
+    });
+    const syncConfigCall = calls.find((c) => c[0] === 'ob' && c[1] === 'sync-config');
+    assert.ok(syncConfigCall, 'ob sync-config must be called for a linked vault');
+    const configsArg = syncConfigCall[syncConfigCall.indexOf('--configs') + 1];
+    assert.equal(configsArg, 'app,community-plugin,community-plugin-data');
+  });
+
+  it('the tracked defaults keep community-plugin and community-plugin-data', () => {
+    const tracked = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'sync.config.json'), 'utf8'));
+    assert.ok(tracked.defaults.configs.includes('community-plugin'));
+    assert.ok(tracked.defaults.configs.includes('community-plugin-data'));
+  });
+});

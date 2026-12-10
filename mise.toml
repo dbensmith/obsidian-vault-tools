@@ -43,3 +43,11 @@ run = "node {{ config_root }}/scripts/obsidian-plugins/rules-sync.cjs --check"
 [tasks.test]
 description = "Run every *.test.cjs test in this repo"
 run = "node --test"
+
+[tasks."sync:headless"]
+description = "Headless only: lint changed notes, then run one Obsidian Headless sync for every configured vault"
+run = "node {{ config_root }}/scripts/headless/lint-then-sync.cjs"
+
+[tasks."sync:headless:dry"]
+description = "Headless only: lint check of changed notes, no sync"
+run = "node {{ config_root }}/scripts/headless/lint-then-sync.cjs --dry-run"

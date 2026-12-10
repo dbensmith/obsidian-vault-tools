@@ -22,6 +22,10 @@
 //       2. Agent hooks install/check (only for harnesses present, unless --harness forces them)
 //       3. Headless Sync (`ob`): sign in from 1Password, disconnect/assert desktop Sync disconnected,
 //                                link + pull-only first sync, apply settings, deploy plugins
+//       4. Sync timer (systemd user units): lint-then-sync every
+//                                headless.syncInterval (default 3min). Skipped with a
+//                                message when systemd is not running; warns (never
+//                                sudo) when user lingering is off
 //
 // Flags: --role desktop|headless   override auto-detected machine role
 //        --harness claude,agy,opencode
@@ -474,11 +478,66 @@ function resolveE2eePassword(c, v, opts = {}) {
   return { name, ref, value, configured };
 }
 
+// Sync settings safety: the .obsidian plugin settings must keep syncing
+// (community-plugin / community-plugin-data in `configs`), because mobile
+// devices receive the Linter rules and plugins through Sync. setup:check
+// reports drift when a vault's effective configs drops either entry, and
+// applying a sync-config always re-adds them (see applySyncConfig below).
+const REQUIRED_SYNC_CONFIGS = ['community-plugin', 'community-plugin-data'];
+
+function effectiveSyncConfigs(v, cfg) {
+  const list = (v && v.sync && v.sync.configs) || (v && v.configs)
+    || (cfg && cfg.defaults && cfg.defaults.configs) || [];
+  return Array.isArray(list) ? [...list] : [];
+}
+
+function configsWithRequiredSyncSettings(list) {
+  const out = Array.isArray(list) ? [...list] : [];
+  for (const required of REQUIRED_SYNC_CONFIGS) {
+    if (!out.includes(required)) out.push(required);
+  }
+  return out;
+}
+const ensureRequiredSyncConfigs = configsWithRequiredSyncSettings;
+
+function findSyncConfigDrift(cfg) {
+  const problems = [];
+  for (const v of (cfg && cfg.vaults) || []) {
+    const configs = effectiveSyncConfigs(v, cfg);
+    const missing = REQUIRED_SYNC_CONFIGS.filter((name) => !configs.includes(name));
+    if (missing.length) {
+      problems.push({ folder: v.folder || v.path, vault: v.folder, missing, configs });
+    }
+  }
+  return problems;
+}
+const checkSyncConfigDrift = findSyncConfigDrift;
+const getSyncConfigDrift = findSyncConfigDrift;
+
+function reportSyncConfigDrift(cfg, opts = {}) {
+  const problems = findSyncConfigDrift(cfg);
+  const shouldReport = opts.check ?? opts.checkOnly ?? CHECK;
+  if (shouldReport) {
+    for (const p of problems) {
+      step(
+        `Vault ${p.folder} Sync configs`,
+        'drift',
+        `configs missing ${p.missing.join(', ')} — .obsidian plugin settings must keep syncing `
+          + `for mobile devices (effective configs: ${p.configs.join(',') || '(none)'})`,
+      );
+    }
+  }
+  return problems;
+}
+
 // 4. Desktop role setup --------------------------------------------------------------------------
 async function desktopSync(c = require('./obsidian-sync/common.cjs'), openVaults = appOpenVaults(), opts = {}) {
   const checkOnly = opts.check ?? CHECK;
   const cfg = c.loadConfig();
   configLib.requireVaults(cfg);
+  if (checkOnly) reportSyncConfigDrift(cfg, { check: true });
+  // Desktop role installs no systemd timer: the Obsidian app syncs
+  // continuously and the agent hooks cover agents.
   console.log(`Role: desktop — Obsidian root: ${cfg.rootPath} — vaults: ${cfg.vaults.map((v) => v.folder).join(', ')}`);
 
   // 4a. Enforce one sync client per vault: refuse if `ob` is linked for any vault.
@@ -562,9 +621,62 @@ async function desktopSync(c = require('./obsidian-sync/common.cjs'), openVaults
 function applySyncConfig(c, cfg, v, mode) {
   const s = v.sync;
   return c.run('ob', ['sync-config', '--path', v.path, '--mode', mode, '--conflict-strategy', s.conflictStrategy,
-    '--file-types', s.fileTypes.join(','), '--configs', s.configs.join(','), '--excluded-folders', s.excludedFolders.join(','),
+    '--file-types', s.fileTypes.join(','), '--configs', configsWithRequiredSyncSettings(s.configs).join(','), '--excluded-folders', s.excludedFolders.join(','),
     '--device-name', cfg.deviceName]);
 }
+
+// Headless-only: install (or, in check mode, report drift for) the systemd
+// user timer that runs lint-then-sync periodically. Rendering, quoting,
+// linger and the systemctl calls live in scripts/headless/systemd.cjs and
+// are all injectable; this wrapper only translates the result into steps.
+function ensureHeadlessSyncTimer(opts = {}) {
+  const checkOnly = opts.check ?? opts.checkOnly ?? CHECK;
+  const cfg = opts.cfg || opts.config;
+  let res;
+  try {
+    const systemdLib = require('./headless/systemd.cjs');
+    res = systemdLib.ensureSystemdTimer({
+      ...opts,
+      cfg,
+      check: checkOnly,
+      checkOnly,
+      scriptPath: opts.scriptPath || path.join(REPO_ROOT, 'scripts', 'headless', 'lint-then-sync.cjs'),
+    });
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    step('Headless sync timer', 'fail', msg);
+    return { status: 'fail', reasons: [msg] };
+  }
+  if (res.status === 'skipped') {
+    step('Headless sync timer', 'skip', res.reason);
+  } else if (res.status === 'fail') {
+    step('Headless sync timer', 'fail', (res.reasons || []).join('; ') || 'failed');
+  } else if (res.status === 'drift') {
+    const mainReasons = (res.driftReasons || []).filter((r) => !/^linger is off/.test(r));
+    if (mainReasons.length) {
+      step('Headless sync timer', 'drift', mainReasons.join('; '));
+    } else {
+      // Only linger is off (reported separately below); the units, enabled
+      // state, and active state themselves match.
+      step('Headless sync timer', 'ok', `installed in ${res.systemdUserDir} (every ${res.syncInterval}), timer enabled and active`);
+    }
+  } else if (res.status === 'changed') {
+    step('Headless sync timer', 'changed', `${(res.changedFiles || []).join(', ')} installed in ${res.systemdUserDir} (every ${res.syncInterval}), timer enabled`);
+  } else {
+    step('Headless sync timer', 'ok', checkOnly
+      ? `installed in ${res.systemdUserDir} (every ${res.syncInterval}), timer enabled and active`
+      : `installed in ${res.systemdUserDir} (every ${res.syncInterval}), timer enabled`);
+  }
+  if (res.linger && res.linger.enabled === false) {
+    // Warn only: never run sudo from setup. The user runs the printed
+    // command once so the timer survives logout/reboot without a login.
+    step('Headless sync timer linger', 'drift', `linger is off — run: ${res.linger.command}`);
+  }
+  return res;
+}
+const installHeadlessSyncTimer = ensureHeadlessSyncTimer;
+const setupHeadlessTimer = ensureHeadlessSyncTimer;
+const ensureSystemdTimer = ensureHeadlessSyncTimer;
 
 async function syncVault(c, cfg, v, remoteList, openVaults = appOpenVaults(), opts = {}) {
   const checkOnly = opts.check ?? CHECK;
@@ -613,6 +725,7 @@ async function headlessSync(c = require('./obsidian-sync/common.cjs'), openVault
   const checkOnly = opts.check ?? CHECK;
   const cfg = c.loadConfig();
   configLib.requireVaults(cfg);
+  if (checkOnly) reportSyncConfigDrift(cfg, { check: true });
   console.log(`Role: headless — Obsidian root: ${cfg.rootPath} — vaults: ${cfg.vaults.map((v) => v.folder).join(', ')}`);
 
   let acct = c.obAccountCheck();
@@ -640,6 +753,12 @@ async function headlessSync(c = require('./obsidian-sync/common.cjs'), openVault
   }
 
   for (const v of cfg.vaults) await syncVault(c, cfg, v, acct.out, openVaults, opts);
+
+  // Periodic lint-then-sync timer (headless only). In --check mode this
+  // reports drift instead of writing; without systemd it skips cleanly.
+  if (!opts.skipSystemdTimer && !opts.skipHeadlessTimer && !opts.skipTimer) {
+    ensureHeadlessSyncTimer({ ...opts, cfg, check: checkOnly });
+  }
 }
 
 if (require.main === module) {
@@ -689,6 +808,17 @@ module.exports = {
   desktopSync,
   syncVault,
   headlessSync,
+  REQUIRED_SYNC_CONFIGS,
+  effectiveSyncConfigs,
+  configsWithRequiredSyncSettings,
+  ensureRequiredSyncConfigs,
+  findSyncConfigDrift,
+  checkSyncConfigDrift,
+  reportSyncConfigDrift,
+  ensureHeadlessSyncTimer,
+  installHeadlessSyncTimer,
+  setupHeadlessTimer,
+  ensureSystemdTimer,
   secretsFor,
   e2eeSecretNameFor,
   resolveE2eePassword,

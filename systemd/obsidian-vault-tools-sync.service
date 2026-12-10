@@ -1,0 +1,9 @@
+[Unit]
+Description=Obsidian vault tools: lint vault notes, then run one-shot Obsidian Headless sync
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{nodePath}} {{scriptPath}}
+WorkingDirectory={{workingDirectory}}
+Nice=10

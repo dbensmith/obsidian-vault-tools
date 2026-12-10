@@ -2,6 +2,9 @@
   "role": "auto",
   "root": "~/Obsidian",
   "deviceName": "{hostname} (headless)",
+  "headless": {
+    "syncInterval": "3min"
+  },
   "defaults": {
     "mode": "bidirectional",
     "conflictStrategy": "merge",
