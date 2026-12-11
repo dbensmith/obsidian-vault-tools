@@ -25,20 +25,20 @@
 //                    config/pii-guard.local.example.txt), matched
 //                    case-insensitively.
 //
-// Third-party plugin bundles (scripts/obsidian-plugins/<id>/main.js and
-// styles.css) are skipped for every rule except the deny list. Binary files
-// are likewise scanned for the deny list only.
+// Third-party plugin bundles are no longer vendored in this repository, so
+// every tracked file is scanned for every rule. Binary files are scanned for
+// the deny list only.
 //
 // Usage: node scripts/pii-guard.cjs [--staged] [--root <dir>]
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { REPO_ROOT, toPosixPath } = require('./lib/config.cjs');
+const processLib = require('./lib/process.cjs');
+const cliLib = require('./lib/cli.cjs');
 
-const REPO_ROOT = path.resolve(__dirname, '..');
 const DENY_LIST_FILE = path.join('config', 'pii-guard.local.txt');
 const ALLOWED_HOME_NAMES = new Set(['user', 'runner', 'username']);
 const DOCUMENTATION_V4_PREFIXES = [[192, 0, 2], [198, 51, 100], [203, 0, 113]];
-const BUNDLE_RE = /^scripts\/obsidian-plugins\/[^/]+\/(main\.js|styles\.css)$/;
 
 function usage() {
   return [
@@ -50,37 +50,18 @@ function usage() {
     '1Password-style IDs, non-documentation IPv4 addresses, and literals',
     'from config/pii-guard.local.txt when present. Exits 1 with',
     'file:line, rule, and the matched text only (never more).',
-    'Third-party plugin bundles under scripts/obsidian-plugins/<id>/',
-    '(main.js, styles.css) are scanned for the deny list only.',
   ].join('\n');
 }
 
 function parseArgs(argv = []) {
-  const out = { staged: false, root: null, help: false };
-  const args = [...argv];
-  for (let i = 0; i < args.length; i++) {
-    const a = String(args[i]);
-    if (a === '--staged') out.staged = true;
-    else if (a === '--root') {
-      if (!args[i + 1]) throw new Error('--root requires a directory');
-      out.root = String(args[++i]);
-    } else if (a.startsWith('--root=')) {
-      out.root = a.slice('--root='.length);
-      if (!out.root) throw new Error('--root requires a directory');
-    } else if (a === '--help' || a === '-h') out.help = true;
-    else if (a.startsWith('-')) throw new Error(`unknown option: ${a}`);
-    else throw new Error(`unexpected argument: ${a}`);
-  }
-  return out;
+  const parsed = cliLib.parseArgs(argv, { booleans: ['staged'], values: ['root'] });
+  return { staged: parsed.flags.staged, root: parsed.values.root, help: parsed.flags.help };
 }
-const parseCliArgs = parseArgs;
 
+// Git names come POSIX-style; on Windows a worktree path may still carry
+// backslashes, so both separators become '/'.
 function normalizeRelPath(p) {
-  return String(p || '').split(path.sep).join('/').replace(/\\/g, '/');
-}
-
-function isSkippedBundle(relPath) {
-  return BUNDLE_RE.test(normalizeRelPath(relPath));
+  return toPosixPath(p).replace(/\\/g, '/');
 }
 
 function loadDenyList(root, opts = {}) {
@@ -135,7 +116,6 @@ function scanLine(line, relPath, lineNo, denyLower, findings) {
       if (idx !== -1) add('deny-list', line.slice(idx, idx + literal.length));
     }
   }
-  if (isSkippedBundle(relPath)) return;
 
   for (const m of line.matchAll(/\b[A-Za-z]:[\\/]Users[\\/]([^\s\\/"'`]+)/g)) {
     if (!isAllowedHomeName(m[1])) add('home-path', m[0]);
@@ -185,7 +165,6 @@ function scanContent(content, relPath, opts = {}) {
     return scanText(buf.toString('latin1'), relPath, opts)
       .filter((f) => f.rule === 'deny-list');
   }
-  void isBinary;
   return scanText(buf.toString('utf8'), relPath, opts);
 }
 
@@ -198,16 +177,20 @@ function scanFiles(files, opts = {}) {
 }
 
 function runGit(root, args, opts = {}) {
-  const runner = opts.runGit || opts.gitRun || spawnSync;
-  const r = runner('git', args, { cwd: root, timeout: opts.timeout || 60000, windowsHide: true });
-  const result = r || {};
+  const r = processLib.runSync('git', args, {
+    cwd: root,
+    timeout: opts.timeout || 60000,
+    encoding: 'buffer',
+    trim: false,
+    spawnSync: opts.runGit,
+  });
+  const stdout = r.stdout;
+  const text = Buffer.isBuffer(stdout) ? stdout.toString('utf8') : String(stdout || r.out || '');
   return {
-    status: result.error ? -1 : (result.status === undefined || result.status === null ? -1 : result.status),
-    buffer: Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(String(result.stdout || result.out || ''), 'utf8'),
-    text: result.stdout !== undefined && !Buffer.isBuffer(result.stdout)
-      ? String(result.stdout || '')
-      : (Buffer.isBuffer(result.stdout) ? result.stdout.toString('utf8') : String(result.out || '')),
-    error: result.error || null,
+    status: r.status,
+    buffer: Buffer.isBuffer(stdout) ? stdout : Buffer.from(text, 'utf8'),
+    text,
+    error: r.error,
   };
 }
 
@@ -248,35 +231,26 @@ function collectTrackedFiles(root, opts = {}) {
 function main(argv = process.argv.slice(2), opts = {}) {
   const log = opts.log || ((m) => console.log(m));
   const errorLog = opts.errorLog || ((m) => console.error(m));
-  let parsed;
-  try {
-    parsed = parseArgs(argv);
-  } catch (err) {
-    errorLog(`${err && err.message ? err.message : String(err)}\n${usage()}`);
-    return 2;
-  }
-  if (parsed.help) {
-    log(usage());
-    return 0;
-  }
-  const root = opts.root || parsed.root || REPO_ROOT;
-  try {
+  return cliLib.runMain((args, ctx) => {
+    const parsed = parseArgs(args);
+    if (parsed.help) {
+      ctx.log(usage());
+      return 0;
+    }
+    const root = opts.root || parsed.root || REPO_ROOT;
     const denyList = loadDenyList(root, opts);
     const files = collectTrackedFiles(root, { staged: parsed.staged, runGit: opts.runGit });
     const findings = scanFiles(files, { denyList });
     for (const f of findings) {
-      errorLog(`${f.file}:${f.line}: ${f.rule}: ${f.match}`);
+      ctx.errorLog(`${f.file}:${f.line}: ${f.rule}: ${f.match}`);
     }
     if (findings.length) {
-      errorLog(`pii-guard: ${findings.length} finding(s)${opts.staged || parsed.staged ? ' in staged files' : ''} — move/remove the matched text (only the match is shown above)`);
+      ctx.errorLog(`pii-guard: ${findings.length} finding(s)${opts.staged || parsed.staged ? ' in staged files' : ''} — move/remove the matched text (only the match is shown above)`);
       return 1;
     }
-    log(`pii-guard: no findings in ${files.length} file(s)${parsed.staged ? ' (staged)' : ''}`);
+    ctx.log(`pii-guard: no findings in ${files.length} file(s)${parsed.staged ? ' (staged)' : ''}`);
     return 0;
-  } catch (err) {
-    errorLog(err && err.message ? err.message : String(err));
-    return 2;
-  }
+  }, { argv, usage, log, errorLog, errorExit: 2 });
 }
 
 if (require.main === module) {
@@ -284,17 +258,11 @@ if (require.main === module) {
 }
 
 module.exports = {
-  REPO_ROOT,
-  DENY_LIST_FILE,
   usage,
   parseArgs,
-  parseCliArgs,
-  normalizeRelPath,
-  isSkippedBundle,
   loadDenyList,
   scanText,
   scanContent,
   scanFiles,
-  collectTrackedFiles,
   main,
 };

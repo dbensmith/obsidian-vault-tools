@@ -9,7 +9,8 @@
 //
 // Usage: node secrets-batch-helper.cjs <ENV_NAME> [<ENV_NAME> ...]
 
-const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const { parseArgs, errorText } = require('./cli.cjs');
+const { NAME_RE } = require('./secrets.cjs');
 
 function collect(names, env = process.env) {
   const out = {};
@@ -26,18 +27,26 @@ function usage() {
 }
 
 if (require.main === module) {
-  const args = process.argv.slice(2);
-  if (args.includes('--help') || args.includes('-h')) {
-    process.stdout.write(`${usage()}\n`);
-  } else if (args.length === 0) {
-    process.stderr.write('secrets-batch-helper: at least one environment variable name is required\n');
+  let parsed;
+  try {
+    parsed = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`secrets-batch-helper: ${errorText(err)}\n`);
     process.exitCode = 2;
-  } else if (!args.every((a) => NAME_RE.test(a))) {
-    process.stderr.write('secrets-batch-helper: names must match [A-Za-z_][A-Za-z0-9_]*\n');
-    process.exitCode = 2;
-  } else {
-    process.stdout.write(`${JSON.stringify(collect(args))}\n`);
+  }
+  if (parsed) {
+    if (parsed.flags.help) {
+      process.stdout.write(`${usage()}\n`);
+    } else if (parsed.rest.length === 0) {
+      process.stderr.write('secrets-batch-helper: at least one environment variable name is required\n');
+      process.exitCode = 2;
+    } else if (!parsed.rest.every((a) => NAME_RE.test(a))) {
+      process.stderr.write('secrets-batch-helper: names must match [A-Za-z_][A-Za-z0-9_]*\n');
+      process.exitCode = 2;
+    } else {
+      process.stdout.write(`${JSON.stringify(collect(parsed.rest))}\n`);
+    }
   }
 }
 
-module.exports = { collect, usage, NAME_RE };
+module.exports = { collect };

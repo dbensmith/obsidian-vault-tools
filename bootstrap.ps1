@@ -32,7 +32,10 @@ $ErrorActionPreference = 'Stop'
 for ($i = 0; $i -lt $RemainingArgs.Count; $i++) {
   $arg = $RemainingArgs[$i]
   if ($arg -eq '--role') {
-    if ($i + 1 -ge $RemainingArgs.Count) { throw '--role requires desktop|headless' }
+    if ($i + 1 -ge $RemainingArgs.Count) {
+      [Console]::Error.WriteLine('bootstrap: --role requires desktop|headless')
+      exit 2
+    }
     $Role = $RemainingArgs[$i + 1]
     $i++
   } elseif ($arg -like '--role=*') {
@@ -41,11 +44,13 @@ for ($i = 0; $i -lt $RemainingArgs.Count; $i++) {
     Get-Help $PSCommandPath -Detailed
     exit 0
   } else {
-    throw "Unknown argument: $arg (try --help)"
+    [Console]::Error.WriteLine("bootstrap: unknown argument: $arg (try --help)")
+    exit 2
   }
 }
 if ($Role -and $Role -notin @('desktop', 'headless')) {
-  throw "--role must be desktop|headless (got: $Role)"
+  [Console]::Error.WriteLine("bootstrap: --role must be desktop|headless (got: $Role)")
+  exit 2
 }
 
 # Run everything from the repo root (this script's directory).
@@ -81,7 +86,9 @@ try {
 
   # --- 1Password CLI: never installed/logged into here; stop before setup ---
   if (-not (Get-Command op -ErrorAction SilentlyContinue)) {
-    Write-Error "The 1Password CLI (op) is not installed; setup needs it to seed local config. Install it from the official instructions: https://developer.1password.com/docs/cli/get-started/ On a headless machine, sign in with `op signin` or set OP_SERVICE_ACCOUNT_TOKEN."
+    [Console]::Error.WriteLine('bootstrap: the 1Password CLI (`op`) is not installed; setup needs it to seed local config.')
+    [Console]::Error.WriteLine('Install it from the official instructions: https://developer.1password.com/docs/cli/get-started/')
+    [Console]::Error.WriteLine('On a headless machine, sign in with `op signin` or set OP_SERVICE_ACCOUNT_TOKEN.')
     exit 1
   }
 

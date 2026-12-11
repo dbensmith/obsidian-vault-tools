@@ -42,13 +42,12 @@
 // `mise run config:init`, `mise run config:check`, `mise run setup`,
 // `mise run setup:check`.
 const fs = require('node:fs');
-const path = require('node:path');
-const { spawnSync } = require('node:child_process');
-const { REPO_ROOT } = require('./lib/config.cjs');
-const { e2eeSecretName } = require('./lib/secrets.cjs');
+const { SECRETS_TEMPLATE_FILE, LOCAL_CONFIG_FILE } = require('./lib/config.cjs');
+const fsLib = require('./lib/fs.cjs');
+const cliLib = require('./lib/cli.cjs');
+const secretsLib = require('./lib/secrets.cjs');
+const { e2eeSecretName, ACCOUNT_SECRET_NAMES } = secretsLib;
 
-const SECRETS_TEMPLATE_FILE = path.join(REPO_ROOT, 'config', 'secrets.env.tpl');
-const LOCAL_CONFIG_FILE = path.join(REPO_ROOT, 'config', 'sync.config.local.json');
 const TAG_PREFIX = 'obsidian-vault-tools';
 const ACCOUNT_TAG = `${TAG_PREFIX}/account`;
 const E2EE_TAG = `${TAG_PREFIX}/e2ee`;
@@ -88,25 +87,17 @@ function usage() {
 }
 
 function parseArgs(argv = []) {
-  const out = { force: false, dryRun: false, fromJson: null, help: false };
-  const args = [...argv];
-  for (let i = 0; i < args.length; i++) {
-    const a = String(args[i]);
-    if (a === '--force') out.force = true;
-    else if (a === '--dry-run') out.dryRun = true;
-    else if (a === '--from-json') {
-      if (!args[i + 1]) throw new Error('--from-json requires a file path');
-      out.fromJson = String(args[++i]);
-    } else if (a.startsWith('--from-json=')) {
-      out.fromJson = a.slice('--from-json='.length);
-      if (!out.fromJson) throw new Error('--from-json requires a file path');
-    } else if (a === '--help' || a === '-h') out.help = true;
-    else if (a.startsWith('-')) throw new Error(`unknown option: ${a}`);
-    else throw new Error(`unexpected argument: ${a}`);
-  }
-  return out;
+  const parsed = cliLib.parseArgs(argv, {
+    booleans: ['force', 'dry-run'],
+    values: ['from-json'],
+  });
+  return {
+    force: parsed.flags.force,
+    dryRun: parsed.flags.dryRun,
+    fromJson: parsed.values.fromJson,
+    help: parsed.flags.help,
+  };
 }
-const parseCliArgs = parseArgs;
 
 function normalizeItem(item) {
   if (!item || typeof item !== 'object') return null;
@@ -129,6 +120,8 @@ function tagsWithPrefix(item, prefix) {
   return item.tags.filter((t) => t.startsWith(prefix) && t.slice(prefix.length) !== '');
 }
 
+// TODO(lib): lib/fs.cjs has this comparator internally but does not export
+// it; import it from there once the frozen API is extended.
 function compareStrings(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -188,11 +181,15 @@ function buildConfigFromItems(rawItems) {
   vaults.sort((a, b) => compareStrings(a.folder, b.folder));
 
   const ref = (item, field) => `${'op'}://${item.vaultId}/${item.id}/${field}`;
+  // 1Password field LABELS per account secret (op item list has no field IDs).
+  const accountFieldLabels = {
+    OBSIDIAN_EMAIL: 'username',
+    OBSIDIAN_PASSWORD: 'password',
+    OBSIDIAN_MFA: 'one-time password?attribute=otp',
+  };
   const lines = [
     `# Obsidian account. vault: ${account.vaultName}, item: ${account.title}`,
-    `OBSIDIAN_EMAIL=${ref(account, 'username')}`,
-    `OBSIDIAN_PASSWORD=${ref(account, 'password')}`,
-    `OBSIDIAN_MFA=${ref(account, 'one-time password?attribute=otp')}`,
+    ...ACCOUNT_SECRET_NAMES.map((name) => `${name}=${ref(account, accountFieldLabels[name])}`),
     '# End-to-end encryption password for each vault folder: OBSIDIAN_E2EE_<FOLDER>,',
     '# folder name upper-cased with every non-alphanumeric character replaced by _ (my-vault -> MY_VAULT).',
   ];
@@ -201,70 +198,44 @@ function buildConfigFromItems(rawItems) {
     lines.push(`${e2eeSecretName(v.folder)}=${ref(v.item, 'password')}`);
   }
   const secretsText = `${lines.join('\n')}\n`;
-  const syncConfigText = `${JSON.stringify({
+  const syncConfigText = fsLib.serializeJson({
     vaults: vaults.map((v) => ({ folder: v.folder, remoteVault: v.remoteVault })),
-  }, null, 2)}\n`;
+  });
   return { secretsText, syncConfigText, vaults, account };
 }
 
 function readItemsFromJsonFile(file) {
-  let text;
-  try {
-    text = fs.readFileSync(file, 'utf8');
-  } catch (err) {
-    throw new Error(`cannot read --from-json file ${file}: ${err && err.message ? err.message : String(err)}`);
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch (err) {
-    throw new Error(`cannot parse --from-json file ${file} as JSON: ${err && err.message ? err.message : String(err)}`);
-  }
+  const parsed = fsLib.readJson(file, { label: `--from-json file ${file}` });
   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.items)) {
     return parsed.items;
   }
   return parsed;
 }
 
-function defaultOpListRunner(cmd, args, opts = {}) {
-  const r = spawnSync(cmd, args, {
-    encoding: 'utf8',
-    timeout: opts.timeout || 120000,
-    windowsHide: true,
-  });
-  return {
-    status: r.error ? -1 : r.status,
-    out: r.out !== undefined ? r.out : `${r.stdout || ''}${r.stderr || ''}`,
-    error: r.error || null,
-  };
-}
-
 // Fetch the tagged items with exactly one `op` process. Injectable via
-// opts.opRun / opts.runOp (spawnSync-shaped (cmd, args, opts) => result).
+// opts.opRun (spawnSync-shaped (cmd, args, opts) => result).
 function fetchItemsWithOp(opts = {}) {
-  const runner = opts.opRun || opts.runOp || opts.run || defaultOpListRunner;
   let r;
   try {
-    r = runner('op', [...OP_ITEMS_COMMAND], { timeout: opts.timeout || 120000 });
+    r = secretsLib.runOpCommand([...OP_ITEMS_COMMAND], { opRun: opts.opRun, timeout: opts.timeout });
   } catch (err) {
-    throw new Error(`could not run \`op item list\`: ${err && err.message ? err.message : String(err)}`);
+    throw new Error(`could not run \`op item list\`: ${cliLib.errorText(err)}`);
   }
-  r = r || {};
-  const out = r.out !== undefined ? String(r.out || '') : `${r.stdout || ''}${r.stderr || ''}`;
+  const out = String(r.out || '');
   if (r.error && r.error.code === 'ENOENT') {
     throw new Error(`\`op\` (1Password CLI) was not found on PATH — install it from ${OP_INSTALL_URL} and re-run`);
   }
   if (r.error || r.status !== 0) {
-    const detail = out.trim().slice(0, 300);
-    if (/not signed in|sign ?in|locked|session|unauthori[sz]ed|authenticat/i.test(out)) {
+    const detail = secretsLib.sanitizeErrorText(out);
+    if (secretsLib.isOpAuthError(out)) {
       throw new Error('`op` is not signed in (or 1Password is locked): run `op signin` first — on a headless machine use `op signin` or OP_SERVICE_ACCOUNT_TOKEN');
     }
-    throw new Error(`\`op item list --tags ${TAG_PREFIX} --format json\` failed (exit ${r.status === undefined ? '?' : r.status})${detail ? `: ${detail}` : ''}`);
+    throw new Error(`\`op item list --tags ${TAG_PREFIX} --format json\` failed (exit ${r.status})${detail ? `: ${detail}` : ''}`);
   }
   try {
     return JSON.parse(out);
   } catch (err) {
-    throw new Error(`could not parse the \`op item list\` JSON response: ${err && err.message ? err.message : String(err)}`);
+    throw new Error(`could not parse the \`op item list\` JSON response: ${cliLib.errorText(err)}`);
   }
 }
 
@@ -272,8 +243,8 @@ function fetchItemsWithOp(opts = {}) {
 // secretsPath, syncConfigPath, log }. Synchronous by design (one spawned
 // process + file writes); callers in setup-machine.cjs use it directly.
 function runConfigInit(opts = {}) {
-  const secretsPath = opts.secretsPath || opts.secretsFile || SECRETS_TEMPLATE_FILE;
-  const syncConfigPath = opts.syncConfigPath || opts.syncConfigFile || opts.localConfigPath || LOCAL_CONFIG_FILE;
+  const secretsPath = opts.secretsPath || SECRETS_TEMPLATE_FILE;
+  const syncConfigPath = opts.syncConfigPath || LOCAL_CONFIG_FILE;
   const log = opts.log || ((m) => console.log(m));
   const exists = opts.existsSync || fs.existsSync;
   const force = Boolean(opts.force);
@@ -298,34 +269,23 @@ function runConfigInit(opts = {}) {
   if (existing.length) {
     throw new Error(`refusing to overwrite existing local config: ${existing.join(', ')} — re-run with --force to re-seed`);
   }
-  fs.mkdirSync(path.dirname(secretsPath), { recursive: true });
-  fs.writeFileSync(secretsPath, secretsText, 'utf8');
-  fs.mkdirSync(path.dirname(syncConfigPath), { recursive: true });
-  fs.writeFileSync(syncConfigPath, syncConfigText, 'utf8');
+  fsLib.writeAtomic(secretsPath, secretsText);
+  fsLib.writeAtomic(syncConfigPath, syncConfigText);
   log(`wrote ${secretsPath}`);
   log(`wrote ${syncConfigPath}`);
   return { written: [secretsPath, syncConfigPath], dryRun: false, secretsText, syncConfigText, secretsPath, syncConfigPath };
 }
 
 function main(argv = process.argv.slice(2), opts = {}) {
-  let parsed;
-  try {
-    parsed = parseArgs(argv);
-  } catch (err) {
-    console.error(`${err && err.message ? err.message : String(err)}\n${usage()}`);
-    return 2;
-  }
-  if (parsed.help) {
-    console.log(usage());
+  return cliLib.runMain((args, ctx) => {
+    const parsed = parseArgs(args);
+    if (parsed.help) {
+      ctx.log(usage());
+      return 0;
+    }
+    runConfigInit({ ...parsed, ...opts, log: opts.log || ctx.log });
     return 0;
-  }
-  try {
-    runConfigInit({ ...parsed, ...opts });
-    return 0;
-  } catch (err) {
-    console.error(err && err.message ? err.message : String(err));
-    return 1;
-  }
+  }, { argv, usage, log: opts.log, errorLog: opts.errorLog, errorExit: 1 });
 }
 
 if (require.main === module) {
@@ -333,22 +293,9 @@ if (require.main === module) {
 }
 
 module.exports = {
-  SECRETS_TEMPLATE_FILE,
-  DEFAULT_SECRETS_FILE: SECRETS_TEMPLATE_FILE,
-  LOCAL_CONFIG_FILE,
-  TAG_PREFIX,
-  ACCOUNT_TAG,
-  E2EE_TAG,
-  VAULT_TAG_PREFIX,
-  REMOTE_TAG_PREFIX,
   OP_ITEMS_COMMAND,
-  OP_INSTALL_URL,
-  usage,
   parseArgs,
-  parseCliArgs,
   buildConfigFromItems,
-  readItemsFromJsonFile,
-  fetchItemsWithOp,
   runConfigInit,
   main,
 };

@@ -2,15 +2,15 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { checkNames, runConfigCheck, runChecker } = require('./config-check.cjs');
+const { tmpDir, cleanupDir, opRef } = require('./lib/test-helpers.cjs');
 
-const ref = (vaultId, itemId, field) => `${'op'}://${vaultId}/${itemId}/${field}`;
+const ref = (vaultId, itemId, field) => opRef(vaultId, itemId, field);
 
 function tmpSetup() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-tools-config-check-'));
+  const dir = tmpDir('vault-tools-config-check-');
   const secretsPath = path.join(dir, 'secrets.env.tpl');
   const syncConfigPath = path.join(dir, 'sync.config.local.json');
   fs.writeFileSync(secretsPath, [
@@ -20,7 +20,7 @@ function tmpSetup() {
     '',
   ].join('\n'), 'utf8');
   fs.writeFileSync(syncConfigPath, JSON.stringify({ vaults: [{ folder: 'Notes', remoteVault: 'Notes' }] }), 'utf8');
-  return { dir, secretsPath, syncConfigPath, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  return { dir, secretsPath, syncConfigPath, cleanup: () => cleanupDir(dir) };
 }
 
 // Fake `op run`: injects resolved values and runs the real checker this
@@ -138,7 +138,7 @@ describe('runConfigCheck', () => {
           opRun: () => { opCalls++; return { status: 0, out: '' }; },
           log: () => {},
         }),
-        /cannot parse .*sync\.config\.local\.json/,
+        /Cannot parse JSON in .*sync\.config\.local\.json/,
       );
       assert.equal(opCalls, 0);
     } finally { t.cleanup(); }

@@ -20,13 +20,15 @@
 // Running this file with --checker manually just checks the current
 // environment and prints names only.
 const fs = require('node:fs');
-const path = require('node:path');
-const { spawnSync } = require('node:child_process');
-const { REPO_ROOT } = require('./lib/config.cjs');
+const { SECRETS_TEMPLATE_FILE, LOCAL_CONFIG_FILE } = require('./lib/config.cjs');
+const fsLib = require('./lib/fs.cjs');
+const cliLib = require('./lib/cli.cjs');
 const secretsLib = require('./lib/secrets.cjs');
+const { collect } = require('./lib/secrets-batch-helper.cjs');
 
-const SECRETS_TEMPLATE_FILE = path.join(REPO_ROOT, 'config', 'secrets.env.tpl');
-const LOCAL_CONFIG_FILE = path.join(REPO_ROOT, 'config', 'sync.config.local.json');
+// TODO(lib): single-source the 1Password CLI install URL (also a literal in
+// config-init.cjs and both bootstrap scripts) once lib/config.cjs is unfrozen.
+const OP_INSTALL_URL = 'https://developer.1password.com/docs/cli/get-started/';
 
 function usage() {
   return [
@@ -44,11 +46,12 @@ function usage() {
   ].join('\n');
 }
 
-// Pure checker logic: returns one "NAME: ok|MISSING" line per name.
+// Pure checker logic: returns one "NAME: ok|MISSING" line per name. The
+// presence rule (unset/empty -> missing) is the batch helper's collect.
 function checkNames(names, env = process.env) {
+  const values = collect(names, env);
   return (names || []).map((name) => {
-    const value = env[name];
-    const ok = value !== undefined && value !== null && String(value) !== '';
+    const ok = values[name] !== null;
     return { name, ok, line: `${name}: ${ok ? 'ok' : 'MISSING'}` };
   });
 }
@@ -61,10 +64,8 @@ function runChecker(names, env = process.env, opts = {}) {
 }
 
 function readAndParseSecrets(secretsPath) {
-  let text;
-  try {
-    text = fs.readFileSync(secretsPath, 'utf8');
-  } catch {
+  const text = fsLib.readText(secretsPath);
+  if (text === null) {
     throw new Error(`missing ${secretsPath} — seed it with \`mise run config:init\``);
   }
   const parsed = secretsLib.parseSecretsTemplate(text);
@@ -76,18 +77,10 @@ function readAndParseSecrets(secretsPath) {
 }
 
 function readAndParseSyncConfig(syncConfigPath) {
-  let text;
-  try {
-    text = fs.readFileSync(syncConfigPath, 'utf8');
-  } catch {
+  if (!fs.existsSync(syncConfigPath)) {
     throw new Error(`missing ${syncConfigPath} — seed it with \`mise run config:init\``);
   }
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch (err) {
-    throw new Error(`cannot parse ${syncConfigPath}: ${err && err.message ? err.message : String(err)}`);
-  }
+  const parsed = fsLib.readJson(syncConfigPath);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`${syncConfigPath} must contain a JSON object`);
   }
@@ -97,30 +90,10 @@ function readAndParseSyncConfig(syncConfigPath) {
   return parsed;
 }
 
-function defaultOpRun(cmd, args, opts = {}) {
-  const r = spawnSync(cmd, args, {
-    encoding: 'utf8',
-    timeout: opts.timeout || 120000,
-    windowsHide: true,
-  });
-  return {
-    status: r.error ? -1 : r.status,
-    out: r.out !== undefined ? r.out : `${r.stdout || ''}${r.stderr || ''}`,
-    error: r.error || null,
-  };
-}
-
-function sanitizeOpText(text) {
-  return String(text == null ? '' : text)
-    .replace(/op:\/\/[^\s"']+/g, 'op://***')
-    .trim()
-    .slice(0, 300);
-}
-
 // opts: { secretsPath, syncConfigPath, opRun, log, errorLog }
 function runConfigCheck(opts = {}) {
-  const secretsPath = opts.secretsPath || opts.secretsFile || SECRETS_TEMPLATE_FILE;
-  const syncConfigPath = opts.syncConfigPath || opts.syncConfigFile || opts.localConfigPath || LOCAL_CONFIG_FILE;
+  const secretsPath = opts.secretsPath || SECRETS_TEMPLATE_FILE;
+  const syncConfigPath = opts.syncConfigPath || LOCAL_CONFIG_FILE;
   const log = opts.log || ((m) => console.log(m));
   const errorLog = opts.errorLog || ((m) => console.error(m));
 
@@ -129,28 +102,33 @@ function runConfigCheck(opts = {}) {
   log(`ok ${secretsPath} (${names.length} variable(s))`);
   log(`ok ${syncConfigPath} (${Array.isArray(syncConfig.vaults) ? syncConfig.vaults.length : 0} vault(s))`);
 
-  const runner = opts.opRun || opts.runOp || opts.run || defaultOpRun;
   const checkerPath = opts.checkerPath || __filename;
   const args = ['run', '--env-file', secretsPath, '--', process.execPath, checkerPath, '--checker', ...names];
   let r;
   try {
-    r = runner('op', args, { timeout: opts.timeout || 120000 }) || {};
+    r = secretsLib.runOpCommand(args, { opRun: opts.opRun, timeout: opts.timeout });
   } catch (err) {
-    errorLog(`failed to resolve references via \`op run\`: ${sanitizeOpText(err && err.message ? err.message : String(err))}`);
+    errorLog(`failed to resolve references via \`op run\`: ${secretsLib.sanitizeErrorText(cliLib.errorText(err))}`);
     return 1;
   }
-  const out = r.out !== undefined ? String(r.out || '') : `${r.stdout || ''}${r.stderr || ''}`;
-  for (const line of out.split(/\r?\n/)) {
-    if (/^[A-Za-z_][A-Za-z0-9_]*: (ok|MISSING)$/.test(line.trim())) log(line.trim());
+  const out = String(r.out || '');
+  for (const raw of out.split(/\r?\n/)) {
+    const line = raw.trim();
+    const m = line.match(/^(.*?): (ok|MISSING)$/);
+    if (m && secretsLib.NAME_RE.test(m[1])) log(line);
   }
   if (r.error || r.status !== 0) {
     const missing = out.split(/\r?\n/).filter((l) => /: MISSING$/.test(l.trim()));
     if (missing.length === 0) {
-      const hint = /sign ?in|locked|session|unauthori[sz]ed|authenticat/i.test(out)
+      if (r.error && r.error.code === 'ENOENT') {
+        errorLog(`\`op\` (1Password CLI) was not found on PATH — install it from ${OP_INSTALL_URL} and re-run`);
+        return 1;
+      }
+      const hint = secretsLib.isOpAuthError(out)
         ? ' (`op` is not signed in, or 1Password is locked — run `op signin`, or set OP_SERVICE_ACCOUNT_TOKEN on a headless machine)'
         : '';
-      const detail = sanitizeOpText(out);
-      errorLog(`failed to resolve every reference via \`op run\` (exit ${r.status === undefined ? '?' : r.status})${hint}${detail ? `: ${detail}` : ''}`);
+      const detail = secretsLib.sanitizeErrorText(out);
+      errorLog(`failed to resolve every reference via \`op run\` (exit ${r.status})${hint}${detail ? `: ${detail}` : ''}`);
     }
     return 1;
   }
@@ -158,25 +136,21 @@ function runConfigCheck(opts = {}) {
 }
 
 function main(argv = process.argv.slice(2), opts = {}) {
-  const args = [...argv];
-  const checkerIdx = args.indexOf('--checker');
-  if (checkerIdx !== -1) {
-    return runChecker(args.slice(checkerIdx + 1), opts.env || process.env, opts);
-  }
-  if (args.includes('--help') || args.includes('-h')) {
-    console.log(usage());
-    return 0;
-  }
-  if (args.length) {
-    console.error(`unexpected argument: ${args[0]}\n${usage()}`);
-    return 2;
-  }
-  try {
-    return runConfigCheck(opts);
-  } catch (err) {
-    console.error(err && err.message ? err.message : String(err));
-    return 1;
-  }
+  return cliLib.runMain((args, ctx) => {
+    const checkerIdx = args.indexOf('--checker');
+    if (checkerIdx !== -1) {
+      return runChecker(args.slice(checkerIdx + 1), opts.env || process.env, { ...opts, log: ctx.log });
+    }
+    const parsed = cliLib.parseArgs(args);
+    if (parsed.flags.help) {
+      ctx.log(usage());
+      return 0;
+    }
+    if (parsed.rest.length) {
+      throw new cliLib.UsageError(`unexpected argument: ${parsed.rest[0]}`);
+    }
+    return runConfigCheck({ ...opts, log: ctx.log, errorLog: ctx.errorLog });
+  }, { argv, usage, log: opts.log, errorLog: opts.errorLog, errorExit: 1 });
 }
 
 if (require.main === module) {
@@ -184,13 +158,9 @@ if (require.main === module) {
 }
 
 module.exports = {
-  SECRETS_TEMPLATE_FILE,
-  LOCAL_CONFIG_FILE,
   usage,
   checkNames,
   runChecker,
-  readAndParseSecrets,
-  readAndParseSyncConfig,
   runConfigCheck,
   main,
 };

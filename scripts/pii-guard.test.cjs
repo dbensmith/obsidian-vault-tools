@@ -2,17 +2,16 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const {
   scanText,
   scanContent,
   scanFiles,
-  isSkippedBundle,
   loadDenyList,
   main,
 } = require('./pii-guard.cjs');
+const { tmpDir, cleanupDir } = require('./lib/test-helpers.cjs');
 
 // Sample bad values are built by concatenation so this test file itself
 // stays clean when the guard scans the repo.
@@ -87,7 +86,7 @@ describe('pii-guard IPv4 addresses', () => {
   });
 });
 
-describe('pii-guard deny list and bundle skipping', () => {
+describe('pii-guard deny list', () => {
   it('flags deny-list literals case-insensitively, with the match only', () => {
     const findings = scanText('hello DENYWORD-ZZZTEST world trailing-secret-sentence', 'a.md', {
       denyList: ['denyword-zzztest'],
@@ -99,15 +98,10 @@ describe('pii-guard deny list and bundle skipping', () => {
     assert.ok(!findings[0].match.includes('trailing-secret-sentence'));
   });
 
-  it('skips third-party bundles for every rule except the deny list', () => {
+  it('scans formerly bundle-skipped plugin paths like any other file', () => {
     const bundle = 'scripts/obsidian-plugins/some-plugin/main.js';
-    assert.equal(isSkippedBundle(bundle), true);
-    assert.equal(isSkippedBundle('scripts/obsidian-plugins/some-plugin/styles.css'), true);
-    assert.equal(isSkippedBundle('scripts/lib/secrets.cjs'), false);
     const dirty = `${badEmail} ${ip(10, 1, 1, 1)} ${id26} ${badWinHome}`;
-    assert.deepEqual(scanText(dirty, bundle), []);
-    const withDeny = scanText(dirty, bundle, { denyList: ['someowner'] });
-    assert.deepEqual(withDeny.map((f) => f.rule), ['deny-list']);
+    assert.deepEqual(scanText(dirty, bundle).map((f) => f.rule).sort(), ['email', 'home-path', 'ipv4-address', 'onepassword-id']);
   });
 
   it('scans binary content for the deny list only', () => {
@@ -121,14 +115,14 @@ describe('pii-guard deny list and bundle skipping', () => {
   });
 
   it('loads the deny list from config/pii-guard.local.txt when present', () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pii-guard-deny-'));
+    const tmp = tmpDir('pii-guard-deny-');
     try {
       fs.mkdirSync(path.join(tmp, 'config'), { recursive: true });
       fs.writeFileSync(path.join(tmp, 'config', 'pii-guard.local.txt'), '# comment\n\nfirst-literal\nsecond-literal\n', 'utf8');
       assert.deepEqual(loadDenyList(tmp), ['first-literal', 'second-literal']);
       assert.deepEqual(loadDenyList(path.join(tmp, 'missing')), []);
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      cleanupDir(tmp);
     }
   });
 });
@@ -141,7 +135,7 @@ describe('pii-guard CLI over a temp git repo', () => {
   }
 
   it('passes clean tracked files and finds staged/worktree violations with file:line', () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pii-guard-repo-'));
+    const tmp = tmpDir('pii-guard-repo-');
     try {
       git(tmp, ['init', '-q']);
       git(tmp, ['config', 'user.email', 'tester@example.com']);
@@ -178,7 +172,7 @@ describe('pii-guard CLI over a temp git repo', () => {
       assert.equal(staged.code, 1);
       assert.match(staged.err, /clean\.md:2: email:/);
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      cleanupDir(tmp);
     }
   });
 

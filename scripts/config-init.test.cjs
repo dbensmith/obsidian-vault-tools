@@ -2,16 +2,16 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const {
   buildConfigFromItems,
   runConfigInit,
   OP_ITEMS_COMMAND,
 } = require('./config-init.cjs');
+const { tmpDir, cleanupDir, opRef } = require('./lib/test-helpers.cjs');
 
 // Fake 1Password IDs (short, obviously fake) and reference builder.
-const ref = (vaultId, itemId, field) => `${'op'}://${vaultId}/${itemId}/${field}`;
+const ref = (vaultId, itemId, field) => opRef(vaultId, itemId, field);
 const accountItem = {
   id: 'acctitemfake001',
   title: 'Obsidian account',
@@ -39,12 +39,12 @@ const unrelated = {
 const fixtureItems = [e2eeWork, unrelated, accountItem, e2eeNotes];
 
 function tmpConfigDir() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-tools-config-init-'));
+  const dir = tmpDir('vault-tools-config-init-');
   return {
     dir,
     secretsPath: path.join(dir, 'config', 'secrets.env.tpl'),
     syncConfigPath: path.join(dir, 'config', 'sync.config.local.json'),
-    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+    cleanup: () => cleanupDir(dir),
   };
 }
 

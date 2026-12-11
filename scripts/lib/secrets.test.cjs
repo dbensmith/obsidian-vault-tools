@@ -2,7 +2,6 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const {
   parseSecretsTemplate,
@@ -11,38 +10,22 @@ const {
   redactSecrets,
 } = require('./secrets.cjs');
 const { collect: collectBatch } = require('./secrets-batch-helper.cjs');
+const { tmpDir, cleanupDir, fakeRunBatch, collectLogs, opRef } = require('./test-helpers.cjs');
 
 // Fake 1Password references use angle-bracket placeholder segments only.
 // (Reference-shaped literals are built by concatenation where a test needs a
 // non-placeholder shape, so the PII guard's own fixtures stay out of the
 // tracked tree.)
-const ref = (vault, item, field) => `${'op'}://${vault}/${item}/${field}`;
 const REFS = {
-  OBSIDIAN_EMAIL: 'op://<vault>/<item>/username',
-  OBSIDIAN_PASSWORD: 'op://<vault>/<item>/password',
-  OBSIDIAN_MFA: 'op://<vault>/<item>/otp?attribute=otp',
+  OBSIDIAN_EMAIL: opRef('<vault>', '<item>', 'username'),
+  OBSIDIAN_PASSWORD: opRef('<vault>', '<item>', 'password'),
+  OBSIDIAN_MFA: opRef('<vault>', '<item>', 'otp?attribute=otp'),
 };
 const VALUES = {
   OBSIDIAN_EMAIL: 'the-account',
   OBSIDIAN_PASSWORD: 'resolved-pass',
   OBSIDIAN_MFA: '482913',
 };
-
-// Fake runBatch: stands in for one whole `op run` process. Reads the
-// references-only temp env file, resolves them from `table`, and answers
-// with the helper's JSON shape, exactly like the real helper.
-function fakeRunBatch(table, calls) {
-  return (tmpFile, names) => {
-    if (calls) calls.push({ tmpFile, names: [...names], content: fs.readFileSync(tmpFile, 'utf8') });
-    const parsed = parseSecretsTemplate(fs.readFileSync(tmpFile, 'utf8'));
-    const out = {};
-    for (const name of names) {
-      const value = table[parsed[name]];
-      out[name] = value === undefined ? null : value;
-    }
-    return { status: 0, out: JSON.stringify(out) };
-  };
-}
 
 describe('secrets template parsing', () => {
   it('parses KEY=VALUE, ignoring comments/blank lines and stripping quotes', () => {
@@ -67,19 +50,19 @@ describe('secrets template parsing', () => {
   });
 
   it('loads the template from disk and tolerates a missing template file', () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-tools-secrets-'));
+    const tmp = tmpDir('vault-tools-secrets-');
     try {
       const tpl = path.join(tmp, 'secrets.env.tpl');
       fs.writeFileSync(tpl, `OBSIDIAN_PASSWORD=${REFS.OBSIDIAN_PASSWORD}\n`, 'utf8');
       const table = { [REFS.OBSIDIAN_PASSWORD]: 'resolved-pass' };
-      const s = createSecrets({ env: {}, templatePath: tpl, runBatch: fakeRunBatch(table) });
+      const s = createSecrets({ env: {}, templatePath: tpl, runBatch: fakeRunBatch({ byRef: table }) });
       assert.equal(s.getSecret('OBSIDIAN_PASSWORD'), 'resolved-pass');
 
-      const missing = createSecrets({ env: {}, templatePath: path.join(tmp, 'nope.env.tpl'), runBatch: fakeRunBatch(table) });
+      const missing = createSecrets({ env: {}, templatePath: path.join(tmp, 'nope.env.tpl'), runBatch: fakeRunBatch({ byRef: table }) });
       assert.equal(missing.getSecret('OBSIDIAN_PASSWORD'), null);
       assert.equal(missing.getSecretRef('OBSIDIAN_PASSWORD'), null);
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      cleanupDir(tmp);
     }
   });
 });
@@ -136,7 +119,7 @@ describe('resolveBatch', () => {
     const s = createSecrets({
       env: { OBSIDIAN_EMAIL: VALUES.OBSIDIAN_EMAIL },
       template: { OBSIDIAN_PASSWORD: REFS.OBSIDIAN_PASSWORD, OBSIDIAN_MFA: REFS.OBSIDIAN_MFA },
-      runBatch: fakeRunBatch(table, calls),
+      runBatch: fakeRunBatch({ byRef: table, calls }),
     });
     const out = s.resolveBatch(['OBSIDIAN_EMAIL', 'OBSIDIAN_PASSWORD', 'OBSIDIAN_MFA', 'OBSIDIAN_UNSET']);
     assert.deepEqual(out, {
@@ -157,7 +140,7 @@ describe('resolveBatch', () => {
   it('spawns no process at all when every value is already provided', () => {
     let calls = 0;
     const s = createSecrets({
-      env: { A: 'plain-a', B: ref('<v>', '<i>', 'password') },
+      env: { A: 'plain-a', B: opRef('<v>', '<i>', 'password') },
       template: {},
       runBatch: () => { calls++; return { status: 0, out: '{}' }; },
     });
@@ -167,7 +150,7 @@ describe('resolveBatch', () => {
 
   it('deletes the temp env file when the runner fails, and redacts references from the error', () => {
     let seenTmp = null;
-    const realRef = ref('somevault', 'someitem', 'password');
+    const realRef = opRef('somevault', 'someitem', 'password');
     const s = createSecrets({
       env: {},
       template: { OBSIDIAN_PASSWORD: realRef },
@@ -228,21 +211,21 @@ describe('resolveBatch', () => {
   });
 
   it('never logs resolved values', () => {
-    const lines = [];
+    const logs = collectLogs();
     const origLog = console.log;
     const origError = console.error;
-    console.log = (m) => lines.push(String(m));
-    console.error = (m) => lines.push(String(m));
+    console.log = logs.log;
+    console.error = logs.error;
     try {
       const table = { [REFS.OBSIDIAN_PASSWORD]: VALUES.OBSIDIAN_PASSWORD };
-      const s = createSecrets({ env: {}, template: { OBSIDIAN_PASSWORD: REFS.OBSIDIAN_PASSWORD }, runBatch: fakeRunBatch(table) });
+      const s = createSecrets({ env: {}, template: { OBSIDIAN_PASSWORD: REFS.OBSIDIAN_PASSWORD }, runBatch: fakeRunBatch({ byRef: table }) });
       assert.equal(s.getSecret('OBSIDIAN_PASSWORD'), VALUES.OBSIDIAN_PASSWORD);
       assert.deepEqual(s.resolveBatch(['OBSIDIAN_PASSWORD']), { OBSIDIAN_PASSWORD: VALUES.OBSIDIAN_PASSWORD });
     } finally {
       console.log = origLog;
       console.error = origError;
     }
-    assert.ok(!lines.join('\n').includes(VALUES.OBSIDIAN_PASSWORD));
+    assert.ok(!logs.text().includes(VALUES.OBSIDIAN_PASSWORD));
   });
 });
 

@@ -333,8 +333,8 @@ test('parseArgs accepts apply/check with --repo in both forms and rejects junk',
   assert.deepEqual(parseArgs(['apply']), { command: 'apply', repo: null, help: false });
   assert.deepEqual(parseArgs(['check', '--repo', 'owner/repo']), { command: 'check', repo: 'owner/repo', help: false });
   assert.deepEqual(parseArgs(['check', '--repo=owner/repo']), { command: 'check', repo: 'owner/repo', help: false });
-  assert.throws(() => parseArgs(['bogus']), /unknown command "bogus"/);
-  assert.throws(() => parseArgs(['apply', '--bogus']), /unknown option "--bogus"/);
+  assert.throws(() => parseArgs(['bogus']), /unknown command: bogus/);
+  assert.throws(() => parseArgs(['apply', '--bogus']), /unknown option: --bogus/);
   assert.throws(() => parseArgs(['apply', '--repo', 'no-slash']), /owner\/name form/);
-  assert.throws(() => parseArgs(['apply', 'extra']), /unexpected argument "extra"/);
+  assert.throws(() => parseArgs(['apply', 'extra']), /unexpected argument: extra/);
 });

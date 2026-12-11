@@ -6,12 +6,21 @@ const path = require('node:path');
 
 const workflowPath = path.join(__dirname, '..', '.github', 'workflows', 'ci.yml');
 const text = fs.readFileSync(workflowPath, 'utf8');
+const ruleset = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'rulesets', 'main.json'), 'utf8'));
 
 describe('.github/workflows/ci.yml naming and pinning contract', () => {
   it('has check and gitleaks jobs with the exact names a ruleset requires', () => {
     assert.match(text, /^  check:\n    name: check$/m);
     assert.match(text, /^  gitleaks:\n    name: gitleaks$/m);
     assert.match(text, /runs-on: ubuntu-latest/);
+  });
+
+  it('ruleset required status checks match the ci.yml job names', () => {
+    const required = ruleset.rules
+      .find((r) => r.type === 'required_status_checks')
+      .parameters.required_status_checks.map((c) => c.context).sort();
+    const jobNames = [...text.matchAll(/^  [\w-]+:\n    name: ([\w-]+)$/gm)].map((m) => m[1]).sort();
+    assert.deepEqual(required, jobNames);
   });
 
   it('runs on push to main and renovate/** and on pull_request', () => {

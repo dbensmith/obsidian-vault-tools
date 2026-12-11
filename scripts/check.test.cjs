@@ -2,12 +2,13 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { collectCjsFiles, runCheck } = require('./check.cjs');
+const { toPosixPath } = require('./lib/config.cjs');
+const { tmpDir, cleanupDir } = require('./lib/test-helpers.cjs');
 
 function tmpTree() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-tools-check-'));
+  const dir = tmpDir('vault-tools-check-');
   fs.mkdirSync(path.join(dir, 'scripts', 'lib'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'node_modules', 'pkg'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'scripts', 'a.cjs'), "'use strict';\n", 'utf8');
@@ -15,14 +16,14 @@ function tmpTree() {
   fs.writeFileSync(path.join(dir, 'scripts', 'a.test.cjs'), "'use strict';\n", 'utf8');
   fs.writeFileSync(path.join(dir, 'scripts', 'not-js.txt'), 'x\n', 'utf8');
   fs.writeFileSync(path.join(dir, 'node_modules', 'pkg', 'dep.cjs'), "'use strict';\n", 'utf8');
-  return { dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  return { dir, cleanup: () => cleanupDir(dir) };
 }
 
 describe('collectCjsFiles', () => {
   it('collects every .cjs outside node_modules/.git, sorted', () => {
     const t = tmpTree();
     try {
-      const rel = collectCjsFiles(t.dir).map((f) => path.relative(t.dir, f).split(path.sep).join('/'));
+      const rel = collectCjsFiles(t.dir).map((f) => toPosixPath(path.relative(t.dir, f)));
       assert.deepEqual(rel, ['scripts/a.cjs', 'scripts/a.test.cjs', 'scripts/lib/b.cjs']);
     } finally { t.cleanup(); }
   });
@@ -45,7 +46,7 @@ describe('runCheck', () => {
       assert.equal(checks.length, 3);
       assert.ok(checks.every((c) => c[0] === '--check'));
       assert.deepEqual(
-        checks.map((c) => path.relative(t.dir, c[1]).split(path.sep).join('/')),
+        checks.map((c) => toPosixPath(path.relative(t.dir, c[1]))),
         ['scripts/a.cjs', 'scripts/a.test.cjs', 'scripts/lib/b.cjs'],
       );
     } finally { t.cleanup(); }

@@ -46,24 +46,23 @@
 //     whose acceptance tests likewise use actor_id 5 / RepositoryRole /
 //     pull_request.
 //
-// All GitHub access goes through an injectable runner (opts.runGh, also
-// accepted as opts.runner / opts.run) with the signature
-// `runGh(args, { input, cwd }) -> { status, stdout, stderr, error }`, so
-// tests never call the real `gh`. The default runner spawns `gh` directly
-// (no shell) and passes request JSON on stdin via `--input -`.
+// All GitHub access goes through an injectable runner (`opts.runGh`) with the
+// signature `runGh(args, { input, cwd }) -> { status, stdout, stderr, error }`,
+// so tests never call the real `gh`. The default runner spawns `gh` directly
+// (no shell) via the shared process layer and passes request JSON on stdin via
+// `--input -`.
 
-const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { REPO_ROOT } = require('../lib/config.cjs');
+const fsLib = require('../lib/fs.cjs');
+const processLib = require('../lib/process.cjs');
+const cliLib = require('../lib/cli.cjs');
 
-const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const RULESET_PATH = path.join(REPO_ROOT, '.github', 'rulesets', 'main.json');
-const DEFAULT_RULESET_PATH = RULESET_PATH;
 
 // Mend Renovate GitHub App integration (app) ID — see header comment.
 const RENOVATE_APP_ID = 2740;
-// RepositoryRole actor_id for the repository admin role — see header comment.
-const REPOSITORY_ADMIN_ROLE_ID = 5;
+// RepositoryRole actor_id for the repository admin role is 5 (see header).
 
 const USAGE = [
   'Usage: node scripts/github/ruleset.cjs apply|check [--repo owner/name]',
@@ -130,18 +129,7 @@ function validateRuleset(desired, source = 'ruleset JSON') {
 }
 
 function loadRuleset(rulesetPath = RULESET_PATH) {
-  let text;
-  try {
-    text = fs.readFileSync(rulesetPath, 'utf8');
-  } catch (err) {
-    throw new Error(`could not read ruleset JSON at ${rulesetPath}: ${err.message}`);
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch (err) {
-    throw new Error(`could not parse ruleset JSON at ${rulesetPath}: ${err.message}`);
-  }
+  const parsed = fsLib.readJson(rulesetPath);
   return validateRuleset(parsed, `ruleset JSON at ${rulesetPath}`);
 }
 
@@ -158,48 +146,50 @@ function loadRuleset(rulesetPath = RULESET_PATH) {
 // identity (rule type / actor type+id / check context), so server-side
 // reordering does not count as drift.
 
-// Identity used to match an element of a desired array to the same element
-// of the actual array, regardless of order.
-function elementIdentity(el) {
+// Identity and display label used to match an element of a desired array to
+// the same element of the actual array regardless of order.
+function elementKey(el) {
   if (!isPlainObject(el)) return null;
-  if (typeof el.type === 'string') return `type:${el.type}`;
-  if (typeof el.actor_type === 'string') return `actor:${el.actor_type}:${el.actor_id ?? ''}`;
-  if (typeof el.context === 'string') return `context:${el.context}`;
+  if (typeof el.type === 'string') return { id: `type:${el.type}`, label: el.type };
+  if (typeof el.actor_type === 'string') {
+    return { id: `actor:${el.actor_type}:${el.actor_id ?? ''}`, label: `${el.actor_type}:${el.actor_id ?? ''}` };
+  }
+  if (typeof el.context === 'string') return { id: `context:${el.context}`, label: el.context };
   return null;
 }
 
-function elementLabel(el) {
-  if (!isPlainObject(el)) return null;
-  if (typeof el.type === 'string') return el.type;
-  if (typeof el.actor_type === 'string') return `${el.actor_type}:${el.actor_id ?? ''}`;
-  if (typeof el.context === 'string') return el.context;
-  return null;
+// Match every desired array element to an actual index: by identity first,
+// then by projecting the candidate onto the desired shape. -1 means missing.
+// Shared by the projection and the diff walk so they can never drift apart.
+function matchElements(desiredArray, actualArray) {
+  const used = new Set();
+  return desiredArray.map((el) => {
+    const key = elementKey(el);
+    let idx = -1;
+    if (key) {
+      idx = actualArray.findIndex((a, i) => {
+        if (used.has(i)) return false;
+        const candidate = elementKey(a);
+        return candidate !== null && candidate.id === key.id;
+      });
+    }
+    if (idx === -1) {
+      idx = actualArray.findIndex(
+        (a, i) => !used.has(i) && deepEqual(projectOntoDesired(el, a), el),
+      );
+    }
+    if (idx !== -1) used.add(idx);
+    return idx;
+  });
 }
 
 function projectOntoDesired(desired, actual) {
   if (Array.isArray(desired)) {
     if (!Array.isArray(actual)) return actual;
-    const used = new Set();
-    const out = [];
-    for (const el of desired) {
-      const identity = elementIdentity(el);
-      let idx = -1;
-      if (identity) {
-        idx = actual.findIndex((a, i) => !used.has(i) && elementIdentity(a) === identity);
-      }
-      if (idx === -1) {
-        idx = actual.findIndex(
-          (a, i) => !used.has(i) && deepEqual(projectOntoDesired(el, a), el),
-        );
-      }
-      if (idx === -1) {
-        out.push({ __rulesetMissingElement: true });
-      } else {
-        used.add(idx);
-        out.push(projectOntoDesired(el, actual[idx]));
-      }
-    }
-    return out;
+    const matched = matchElements(desired, actual);
+    return desired.map((el, i) => (matched[i] === -1
+      ? { __rulesetMissingElement: true }
+      : projectOntoDesired(el, actual[matched[i]])));
   }
   if (isPlainObject(desired)) {
     if (!isPlainObject(actual)) return actual;
@@ -218,10 +208,6 @@ function projectOntoDesired(desired, actual) {
     return out;
   }
   return actual;
-}
-
-function normalizeRuleset(desired, actual) {
-  return projectOntoDesired(desired, actual);
 }
 
 function collectDiffs(desired, actual, at, diffs) {
@@ -246,26 +232,15 @@ function collectDiffs(desired, actual, at, diffs) {
       if (!deepEqual(sortStrings(desired), sortStrings(actual))) diffs.push(at || '(root)');
       return;
     }
-    const used = new Set();
+    const matched = matchElements(desired, actual);
     desired.forEach((el, i) => {
-      const label = elementLabel(el);
+      const label = elementKey(el)?.label;
       const elemPath = label ? `${at}[${label}]` : `${at}[${i}]`;
-      const identity = elementIdentity(el);
-      let idx = -1;
-      if (identity) {
-        idx = actual.findIndex((a, j) => !used.has(j) && elementIdentity(a) === identity);
-      }
-      if (idx === -1) {
-        idx = actual.findIndex(
-          (a, j) => !used.has(j) && deepEqual(projectOntoDesired(el, a), el),
-        );
-      }
-      if (idx === -1) {
+      if (matched[i] === -1) {
         diffs.push(`${elemPath} (missing)`);
         return;
       }
-      used.add(idx);
-      collectDiffs(el, actual[idx], elemPath, diffs);
+      collectDiffs(el, actual[matched[i]], elemPath, diffs);
     });
     if (actual.length !== desired.length) {
       diffs.push(`${at} (unexpected extra entries)`);
@@ -293,35 +268,13 @@ function rulesetsEqual(desired, actual) {
 // ---------------------------------------------------------------------------
 // gh runner (injectable; no shell, JSON in/out via stdin/stdout)
 
-function normalizeGhResult(raw) {
-  const r = raw || {};
-  const stdout = r.stdout != null ? String(r.stdout) : r.out != null ? String(r.out) : '';
-  const stderr = r.stderr != null ? String(r.stderr) : '';
-  return {
-    status: typeof r.status === 'number' ? r.status : r.error ? -1 : 1,
-    stdout,
-    stderr,
-    out: `${stdout}${stderr}`.trim(),
-    error: r.error || null,
-  };
-}
-
 function createGhRunner() {
   return function runGh(args, opts = {}) {
-    const r = spawnSync('gh', args, {
-      encoding: 'utf8',
-      windowsHide: true,
-      shell: false,
+    return processLib.runSync('gh', args, {
       input: opts.input,
       cwd: opts.cwd,
       env: opts.env || process.env,
       timeout: opts.timeout ?? 120000,
-    });
-    return normalizeGhResult({
-      status: r.error ? -1 : r.status,
-      stdout: r.stdout || '',
-      stderr: r.stderr || '',
-      error: r.error || null,
     });
   };
 }
@@ -329,9 +282,9 @@ function createGhRunner() {
 const defaultRunner = createGhRunner();
 
 function resolveRunner(opts = {}) {
-  const runner = opts.runGh || opts.runner || opts.run;
+  const runner = opts.runGh;
   if (runner !== undefined && typeof runner !== 'function') {
-    throw new Error('runGh/runner option must be a function');
+    throw new Error('runGh option must be a function');
   }
   return runner || defaultRunner;
 }
@@ -391,7 +344,7 @@ function parseJsonOutput(res, context) {
 
 function resolveRepo(opts = {}, runner = resolveRunner(opts)) {
   if (opts.repo) return validateRepo(opts.repo);
-  const res = normalizeGhResult(runner(['repo', 'view', '--json', 'nameWithOwner'], {
+  const res = processLib.normalizeRunResult(runner(['repo', 'view', '--json', 'nameWithOwner'], {
     cwd: opts.cwd || REPO_ROOT,
   }));
   if (res.status !== 0) {
@@ -416,7 +369,7 @@ function resolveRepo(opts = {}, runner = resolveRunner(opts)) {
 }
 
 function listRulesets(repo, runner) {
-  const res = normalizeGhResult(runner(['api', `repos/${repo}/rulesets?per_page=100`]));
+  const res = processLib.normalizeRunResult(runner(['api', `repos/${repo}/rulesets?per_page=100`]));
   throwForGhFailure(res, `list rulesets for ${repo}`, { repoNotFound: repo });
   const parsed = parseJsonOutput(res, `list rulesets for ${repo}`);
   if (!Array.isArray(parsed)) {
@@ -426,7 +379,7 @@ function listRulesets(repo, runner) {
 }
 
 function getRuleset(repo, id, runner) {
-  const res = normalizeGhResult(runner(['api', `repos/${repo}/rulesets/${id}`]));
+  const res = processLib.normalizeRunResult(runner(['api', `repos/${repo}/rulesets/${id}`]));
   throwForGhFailure(res, `get ruleset ${id} in ${repo}`);
   const parsed = parseJsonOutput(res, `get ruleset ${id} in ${repo}`);
   if (!isPlainObject(parsed)) {
@@ -439,9 +392,9 @@ function writeRuleset(repo, method, id, desired, runner) {
   const endpoint = id === null || id === undefined
     ? `repos/${repo}/rulesets`
     : `repos/${repo}/rulesets/${id}`;
-  const res = normalizeGhResult(runner(
+  const res = processLib.normalizeRunResult(runner(
     ['api', '--method', method, endpoint, '--input', '-'],
-    { input: `${JSON.stringify(desired, null, 2)}\n` },
+    { input: fsLib.serializeJson(desired) },
   ));
   throwForGhFailure(res, `${method} ruleset in ${repo}`, { repoNotFound: repo });
   try {
@@ -471,14 +424,21 @@ function desiredFromOpts(opts) {
   return loadRuleset(opts.rulesetPath || opts.path || RULESET_PATH);
 }
 
-// ---------------------------------------------------------------------------
-// apply / check
-
-function applyRuleset(opts = {}) {
+// Shared apply/check prologue: load the desired ruleset, resolve the runner
+// and repository, and fetch the current server ruleset.
+function loadCurrent(opts) {
   const desired = desiredFromOpts(opts);
   const runner = resolveRunner(opts);
   const repo = resolveRepo(opts, runner);
   const { summary, current } = findCurrentRuleset(repo, desired, runner);
+  return { desired, runner, repo, summary, current };
+}
+
+// ---------------------------------------------------------------------------
+// apply / check
+
+function applyRuleset(opts = {}) {
+  const { desired, runner, repo, summary, current } = loadCurrent(opts);
 
   if (!summary) {
     const created = writeRuleset(repo, 'POST', null, desired, runner);
@@ -520,10 +480,7 @@ function applyRuleset(opts = {}) {
 }
 
 function checkRuleset(opts = {}) {
-  const desired = desiredFromOpts(opts);
-  const runner = resolveRunner(opts);
-  const repo = resolveRepo(opts, runner);
-  const { summary, current } = findCurrentRuleset(repo, desired, runner);
+  const { desired, repo, summary, current } = loadCurrent(opts);
 
   if (!summary) {
     return {
@@ -553,93 +510,50 @@ function checkRuleset(opts = {}) {
 // CLI
 
 function parseArgs(argv = []) {
-  const parsed = { command: null, repo: null, help: false };
-  const usageError = (message) => {
-    const err = new Error(message);
-    err.isUsageError = true;
-    return err;
-  };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--help' || arg === '-h') {
-      parsed.help = true;
-    } else if (arg === '--repo') {
-      if (!argv[i + 1]) throw usageError('--repo requires a value in owner/name form');
-      parsed.repo = argv[++i];
-    } else if (String(arg).startsWith('--repo=')) {
-      parsed.repo = String(arg).slice('--repo='.length);
-      if (!parsed.repo) throw usageError('--repo requires a value in owner/name form');
-    } else if (String(arg).startsWith('-')) {
-      throw usageError(`unknown option "${arg}"`);
-    } else if (!parsed.command) {
-      parsed.command = arg;
-    } else {
-      throw usageError(`unexpected argument "${arg}" (expected a single command: apply or check)`);
-    }
-  }
-  if (parsed.command && parsed.command !== 'apply' && parsed.command !== 'check') {
-    throw usageError(`unknown command "${parsed.command}" (expected apply or check)`);
-  }
-  if (parsed.repo) {
+  const parsed = cliLib.parseArgs(argv, { commands: ['apply', 'check'], values: ['repo'] });
+  let repo = parsed.values.repo;
+  if (repo) {
     try {
-      parsed.repo = validateRepo(parsed.repo);
+      repo = validateRepo(repo);
     } catch (err) {
-      throw usageError(err.message);
+      throw new cliLib.UsageError(err.message);
     }
   }
-  return parsed;
+  return { command: parsed.command, repo: repo || null, help: parsed.flags.help };
 }
 
 function main(argv = process.argv.slice(2), opts = {}) {
-  const log = typeof opts.log === 'function' ? opts.log : (s) => console.log(s);
-  const errorLog = typeof opts.errorLog === 'function'
-    ? opts.errorLog
-    : (s) => console.error(s);
-
-  let parsed;
-  try {
-    parsed = parseArgs(argv);
-  } catch (err) {
-    errorLog(err && err.message ? err.message : String(err));
-    errorLog(USAGE);
-    return 2;
-  }
-  if (parsed.help) {
-    log(USAGE);
-    return 0;
-  }
-  if (!parsed.command) {
-    errorLog('missing command (expected apply or check)');
-    errorLog(USAGE);
-    return 2;
-  }
-
-  try {
+  return cliLib.runMain((args, ctx) => {
+    const parsed = parseArgs(args);
+    if (parsed.help) {
+      ctx.log(USAGE);
+      return 0;
+    }
+    if (!parsed.command) {
+      throw new cliLib.UsageError('missing command (expected apply or check)');
+    }
     const effective = { ...opts, repo: parsed.repo || opts.repo };
     if (parsed.command === 'apply') {
       const res = applyRuleset(effective);
       if (res.status === 'unchanged') {
-        log(`[ok     ] ruleset "${res.name}" in ${res.repo} — already up to date`);
+        ctx.log(`[ok     ] ruleset "${res.name}" in ${res.repo} — already up to date`);
       } else if (res.status === 'created') {
-        log(`[changed] ruleset "${res.name}" in ${res.repo} — created`);
+        ctx.log(`[changed] ruleset "${res.name}" in ${res.repo} — created`);
       } else {
-        log(`[changed] ruleset "${res.name}" in ${res.repo} — updated`);
-        for (const d of res.differences) log(`[DRIFT  ] ${d}`);
+        ctx.log(`[changed] ruleset "${res.name}" in ${res.repo} — updated`);
+        for (const d of res.differences) ctx.log(`[DRIFT  ] ${d}`);
       }
       return 0;
     }
     const res = checkRuleset(effective);
     if (res.status === 'ok') {
-      log(`[ok     ] ruleset "${res.name}" in ${res.repo} — matches .github/rulesets/main.json`);
+      ctx.log(`[ok     ] ruleset "${res.name}" in ${res.repo} — matches .github/rulesets/main.json`);
       return 0;
     }
-    log(`[DRIFT  ] ruleset "${res.name}" in ${res.repo} — ${res.status === 'missing' ? 'missing (run: mise run github:protect)' : 'differs from .github/rulesets/main.json'}`);
-    for (const d of res.differences) log(`[DRIFT  ] ${d}`);
+    ctx.log(`[DRIFT  ] ruleset "${res.name}" in ${res.repo} — ${res.status === 'missing' ? 'missing (run: mise run github:protect)' : 'differs from .github/rulesets/main.json'}`);
+    for (const d of res.differences) ctx.log(`[DRIFT  ] ${d}`);
     return 1;
-  } catch (err) {
-    errorLog(err && err.message ? err.message : String(err));
-    return 2;
-  }
+  }, { argv, usage: USAGE, log: opts.log, errorLog: opts.errorLog, errorExit: 2 });
 }
 
 if (require.main === module) {
@@ -649,19 +563,14 @@ if (require.main === module) {
 module.exports = {
   REPO_ROOT,
   RULESET_PATH,
-  DEFAULT_RULESET_PATH,
   RENOVATE_APP_ID,
-  REPOSITORY_ADMIN_ROLE_ID,
-  USAGE,
   validateRepo,
   validateRuleset,
   loadRuleset,
   projectOntoDesired,
-  normalizeRuleset,
   diffRuleset,
   rulesetsEqual,
   createGhRunner,
-  runGh: defaultRunner,
   resolveRepo,
   listRulesets,
   getRuleset,
