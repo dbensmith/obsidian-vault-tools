@@ -29,6 +29,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const util = require('node:util');
 const configLib = require('../lib/config.cjs');
 const fsLib = require('../lib/fs.cjs');
 
@@ -403,6 +404,13 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
     }
   }
 
+  // Merged JSON files are compared by value, not bytes: Obsidian rewrites
+  // them in its own format (no trailing newline), which is not drift.
+  const applyMergedJson = (file, info, merged, label) => {
+    if (info.exists && !info.parseError && util.isDeepStrictEqual(info.parsed, merged)) return;
+    applyFile(file, Buffer.from(fsLib.serializeJson(merged), 'utf8'), label);
+  };
+
   // 5. community-plugins.json (idempotent union preserving existing plugins).
   //    A malformed or wrong-shaped existing file throws instead of being
   //    silently replaced (the user's plugin list is never discarded).
@@ -422,11 +430,7 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
   for (const id of pluginIds) {
     if (!mergedCommunity.includes(id)) mergedCommunity.push(id);
   }
-  applyFile(
-    communityPath,
-    Buffer.from(fsLib.serializeJson(mergedCommunity), 'utf8'),
-    'community-plugins.json',
-  );
+  applyMergedJson(communityPath, communityInfo, mergedCommunity, 'community-plugins.json');
 
   // 6. app.json (merge B1-safe settings while preserving unrelated keys).
   //    Same fail-closed rule as step 5 for malformed/wrong-shaped files.
@@ -443,11 +447,7 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
     appJson = appInfo.parsed;
   }
   const mergedAppJson = { ...appJson, ...B1_SAFE_APP_SETTINGS };
-  applyFile(
-    appJsonPath,
-    Buffer.from(fsLib.serializeJson(mergedAppJson), 'utf8'),
-    'app.json',
-  );
+  applyMergedJson(appJsonPath, appInfo, mergedAppJson, 'app.json');
 
   return {
     status: errors.length ? 'fail' : drifts.length ? 'drift' : changes.length ? 'changed' : 'ok',

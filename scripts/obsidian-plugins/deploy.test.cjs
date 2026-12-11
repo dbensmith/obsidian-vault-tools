@@ -185,6 +185,49 @@ test('apply mode seeds missing plugins from the latest upstream release and is i
   assert.deepEqual(fetch2.calls, []);
 });
 
+test('merged app.json/community-plugins.json in Obsidian format (reordered keys, no trailing newline) are ok and untouched in check and apply modes', async (t) => {
+  const vault = tmpVault(t);
+  const initial = await deployVaultConfig(vault, { fetch: makeFakeFetch() });
+  assert.equal(initial.status, 'changed', JSON.stringify(initial.errors));
+
+  const obsDir = path.join(vault, '.obsidian');
+  const appPath = path.join(obsDir, 'app.json');
+  const communityPath = path.join(obsDir, 'community-plugins.json');
+  // Rewrite both merged files exactly as Obsidian writes them: 2-space
+  // indent, NO trailing newline, and (for app.json) keys in another order.
+  // The VALUES are still the merged values (plus an unrelated app.json key,
+  // which the merge preserves), so this is not drift and neither mode may
+  // rewrite the bytes.
+  const appMerged = { ...JSON.parse(fs.readFileSync(appPath, 'utf8')), unrelatedSetting: 'keep-me' };
+  const appReordered = Object.fromEntries(Object.entries(appMerged).reverse());
+  const appBytes = Buffer.from(JSON.stringify(appReordered, null, 2), 'utf8');
+  const communityBytes = Buffer.from(JSON.stringify(JSON.parse(fs.readFileSync(communityPath, 'utf8')), null, 2), 'utf8');
+  assert.equal(appBytes.toString('utf8').endsWith('\n'), false);
+  assert.equal(communityBytes.toString('utf8').endsWith('\n'), false);
+  fs.writeFileSync(appPath, appBytes);
+  fs.writeFileSync(communityPath, communityBytes);
+
+  const checkedFetch = makeFakeFetch();
+  const checked = await deployVaultConfig(vault, { check: true, fetch: checkedFetch });
+  assert.equal(checked.status, 'ok', JSON.stringify(checked));
+  assert.deepEqual(checked.changes, []);
+  assert.deepEqual(checked.drifts, []);
+  assert.deepEqual(checked.errors, []);
+  assert.deepEqual(checkedFetch.calls, []);
+  assert.ok(fs.readFileSync(appPath).equals(appBytes), 'check mode leaves app.json bytes untouched');
+  assert.ok(fs.readFileSync(communityPath).equals(communityBytes), 'check mode leaves community-plugins.json bytes untouched');
+
+  const appliedFetch = makeFakeFetch();
+  const applied = await deployVaultConfig(vault, { fetch: appliedFetch });
+  assert.equal(applied.status, 'ok', JSON.stringify(applied));
+  assert.deepEqual(applied.changes, []);
+  assert.deepEqual(applied.drifts, []);
+  assert.deepEqual(applied.errors, []);
+  assert.deepEqual(appliedFetch.calls, []);
+  assert.ok(fs.readFileSync(appPath).equals(appBytes), 'apply mode leaves app.json bytes untouched');
+  assert.ok(fs.readFileSync(communityPath).equals(communityBytes), 'apply mode leaves community-plugins.json bytes untouched');
+});
+
 test('an installed plugin is never touched, whatever its version', async (t) => {
   const vault = tmpVault(t);
   // A vault where Notebook Navigator is already installed at an old version.
