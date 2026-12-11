@@ -15,14 +15,38 @@ const CONFIG_FILE = path.join(CONFIG_DIR, 'sync.config.json');
 const LOCAL_CONFIG_FILE = path.join(CONFIG_DIR, 'sync.config.local.json');
 const LOCAL_CONFIG_EXAMPLE_FILE = path.join(CONFIG_DIR, 'sync.config.local.example.json');
 const CANONICAL_RULES_DATA = path.join(REPO_ROOT, 'rules', 'obsidian-linter', 'data.json');
+const SECRETS_TEMPLATE_FILE = path.join(CONFIG_DIR, 'secrets.env.tpl');
 
 const NO_VAULTS_MESSAGE =
   'No vaults configured. Copy config/sync.config.local.example.json to ' +
   'config/sync.config.local.json and list your vaults there (folder and remoteVault).';
 
 function homeDirOf(opts = {}) {
-  const h = opts.homedir !== undefined ? opts.homedir : (opts.homeDir !== undefined ? opts.homeDir : os.homedir());
+  // Superset variant (writers/systemd copies): `home` accepted as well.
+  const h = opts.homedir !== undefined ? opts.homedir
+    : (opts.homeDir !== undefined ? opts.homeDir
+      : (opts.home !== undefined ? opts.home : os.homedir()));
   return typeof h === 'function' ? h() : h;
+}
+
+// Obsidian app config directory (the folder holding obsidian.json) per
+// platform: Windows %APPDATA%/obsidian, macOS ~/Library/Application
+// Support/obsidian, Linux $XDG_CONFIG_HOME/obsidian or ~/.config/obsidian.
+// Env values that are blank after trimming fall back to the defaults.
+// opts: { env, platform, homedir/homeDir/home }.
+function appConfigDir(opts = {}) {
+  const env = opts.env || process.env;
+  const platform = opts.platform || process.platform;
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  const home = homeDirOf(opts);
+  const nonEmpty = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  if (platform === 'win32') {
+    return p.join(nonEmpty(env.APPDATA) || p.join(home, 'AppData', 'Roaming'), 'obsidian');
+  }
+  if (platform === 'darwin') {
+    return p.join(home, 'Library', 'Application Support', 'obsidian');
+  }
+  return p.join(nonEmpty(env.XDG_CONFIG_HOME) || p.join(home, '.config'), 'obsidian');
 }
 
 // Expand a leading `~` (alone or followed by a path separator) with the home
@@ -36,6 +60,13 @@ function expandHome(p, opts = {}) {
   return s;
 }
 const expandTilde = expandHome;
+
+// Path with OS separators replaced by '/': vault-relative display/compare
+// strings (the split(path.sep).join('/') idiom, CORE-7). Literal backslashes
+// in POSIX filenames are not converted (pii-guard keeps its own wrapper).
+function toPosixPath(p) {
+  return String(p).split(path.sep).join('/');
+}
 
 // Resolve the Obsidian root: a leading `~` expands against the home directory,
 // absolute paths are used as-is, and relative paths resolve against the repo root.
@@ -108,7 +139,7 @@ function loadConfig(opts = {}) {
   }
 
   const merged = mergeConfig(tracked, local);
-  const rootPath = resolveRootPath(merged.root, { repoRoot, homedir: opts.homedir, homeDir: opts.homeDir });
+  const rootPath = resolveRootPath(merged.root, { repoRoot, homedir: opts.homedir, homeDir: opts.homeDir, home: opts.home });
   const hostname = opts.hostname || os.hostname();
   const deviceName = String(merged.deviceName || '{hostname} (headless)').replace(/\{hostname\}/g, hostname);
   const defaults = merged.defaults || {};
@@ -166,13 +197,28 @@ function findVaultForPath(targetPath, vaults = []) {
   return sorted.find((v) => isPathInside(targetPath, v)) || null;
 }
 
-// The configured vault whose folder, remoteVault or path basename matches
-// name (case-insensitive); null if none.
+// The configured vault matching name, in deterministic tiers (LINT-1):
+// exact folder, exact remoteVault, exact absolute path, then the same
+// three fields case-insensitively (folder, remoteVault, path basename).
+// Null if none. Tier order makes collisions resolve the same everywhere.
 function findVaultByName(cfg, name) {
   if (!name || !hasVaults(cfg)) return null;
-  const wanted = String(name).toLowerCase();
-  return cfg.vaults.find((v) => [v.folder, v.remoteVault, v.path && path.basename(v.path)]
-    .some((n) => n && String(n).toLowerCase() === wanted)) || null;
+  const wanted = String(name);
+  const wantedLower = wanted.toLowerCase();
+  const isAbsoluteWanted = path.isAbsolute(wanted);
+  const tiers = [
+    (v) => v.folder === wanted,
+    (v) => v.remoteVault === wanted,
+    (v) => isAbsoluteWanted && v.path && pathKey(v.path) === pathKey(wanted),
+    (v) => v.folder && String(v.folder).toLowerCase() === wantedLower,
+    (v) => v.remoteVault && String(v.remoteVault).toLowerCase() === wantedLower,
+    (v) => v.path && path.basename(String(v.path)).toLowerCase() === wantedLower,
+  ];
+  for (const tier of tiers) {
+    const hit = cfg.vaults.find(tier);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 // Paths of every configured vault, plus scratch vaults listed in
@@ -201,6 +247,136 @@ function loadVaultPaths(opts = {}) {
   return vaultPaths(cfg, opts);
 }
 
+// Hook vault paths (agent-hook fast path, hooks-6): loadVaultPaths plus
+// OBSIDIAN_VAULT added as an EXTRA vault (~ expanded, deduplicated), and
+// config-file overrides from OBSIDIAN_VAULT_TOOLS_CONFIG_FILE /
+// OBSIDIAN_VAULT_TOOLS_LOCAL_CONFIG_FILE when opts do not supply them.
+// This union semantic is specific to this function; see resolveVaultDir
+// for the linter's override semantic. Never throws.
+function loadHookVaultPaths(opts = {}) {
+  const env = opts.env || process.env;
+  const paths = loadVaultPaths({
+    ...opts,
+    env,
+    configFile: opts.configFile || env.OBSIDIAN_VAULT_TOOLS_CONFIG_FILE || undefined,
+    localConfigFile: opts.localConfigFile || env.OBSIDIAN_VAULT_TOOLS_LOCAL_CONFIG_FILE || undefined,
+  });
+  const scratch = typeof env.OBSIDIAN_VAULT === 'string' ? env.OBSIDIAN_VAULT.trim() : '';
+  if (scratch) {
+    const resolved = path.resolve(expandHome(scratch, opts));
+    if (!paths.some((p) => pathKey(p) === pathKey(resolved))) paths.push(resolved);
+  }
+  return paths;
+}
+
+function defaultLocalRoleFile(opts = {}) {
+  const env = opts.env || process.env;
+  const home = homeDirOf(opts);
+  const nonEmpty = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const base = process.platform === 'win32'
+    ? nonEmpty(env.LOCALAPPDATA) || path.join(home, 'AppData', 'Local')
+    : nonEmpty(env.XDG_STATE_HOME) || path.join(home, '.local', 'state');
+  return path.join(base, 'obsidian-sync-watchdog', 'local.json');
+}
+
+// Resolve machine role: 'desktop' (Obsidian app + CLI) vs 'headless'
+// (Linux/WSL server, no GUI). Precedence (canonical, from
+// obsidian-sync/common.cjs): explicit opts.role -> OBSIDIAN_MACHINE_ROLE
+// env -> per-machine local role file (opts.local object, or opts.localPath
+// file, or the default obsidian-sync-watchdog/local.json; a missing or
+// malformed file falls through) -> cfg.role -> platform/GUI auto-detect.
+function resolveMachineRole(cfg = {}, opts = {}) {
+  const valid = (r) => r === 'desktop' || r === 'headless';
+  if (valid(opts.role)) return opts.role;
+  const env = opts.env || process.env;
+  if (valid(env.OBSIDIAN_MACHINE_ROLE)) return env.OBSIDIAN_MACHINE_ROLE;
+  let local;
+  if (opts.local !== undefined) {
+    local = opts.local;
+  } else {
+    try {
+      local = JSON.parse(fs.readFileSync(opts.localPath || defaultLocalRoleFile({ ...opts, env }), 'utf8'));
+    } catch { local = {}; }
+  }
+  if (local && valid(local.role)) return local.role;
+  if (cfg && valid(cfg.role)) return cfg.role;
+  const platform = opts.platform || process.platform;
+  if (platform === 'win32' || platform === 'darwin') return 'desktop';
+  return (env.DISPLAY || env.WAYLAND_DISPLAY) ? 'desktop' : 'headless';
+}
+
+function vaultPathOf(v, cfg = {}, opts = {}) {
+  if (!v || typeof v !== 'object') return null;
+  if (v.path) {
+    const expanded = expandHome(String(v.path), opts);
+    const base = cfg.rootPath || opts.cwd || process.cwd();
+    return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(base, expanded);
+  }
+  if (cfg.rootPath && v.folder) return path.resolve(path.resolve(String(cfg.rootPath)), String(v.folder));
+  return null;
+}
+
+// Candidate vault dirs for containment lookups: configured vaults (path,
+// or rootPath+folder for hand-built configs) plus
+// OBSIDIAN_LINT_EXTRA_VAULTS, deduplicated.
+function candidateVaultPaths(cfg, opts = {}, env = process.env) {
+  const out = [];
+  const seen = new Set();
+  const add = (p) => {
+    if (!p) return;
+    const resolved = path.resolve(String(p));
+    const key = pathKey(resolved);
+    if (!seen.has(key)) { seen.add(key); out.push(resolved); }
+  };
+  if (hasVaults(cfg)) {
+    for (const v of cfg.vaults) add(vaultPathOf(v, cfg, opts));
+  }
+  const extra = typeof env.OBSIDIAN_LINT_EXTRA_VAULTS === 'string' ? env.OBSIDIAN_LINT_EXTRA_VAULTS : '';
+  for (const entry of extra.split(path.delimiter)) {
+    if (entry.trim()) add(expandHome(entry.trim(), opts));
+  }
+  return out;
+}
+
+// Resolve the single vault directory a linter run targets. This is the
+// superset variant from obsidian-lint.cjs (CORE-8), and its ONE
+// OBSIDIAN_VAULT semantic is OVERRIDE: when no vaultArg is given, a
+// non-empty OBSIDIAN_VAULT selects that one vault (adhoc path, ~
+// expanded), ahead of any configured-vault lookup. It is never a union
+// here; the hook fast path's union lives in loadHookVaultPaths above, and
+// plain vaultPaths() ignores OBSIDIAN_VAULT entirely.
+//
+// Order: vaultArg (configured name via findVaultByName tiers, else adhoc
+// path with ~ expanded, relative paths against opts.cwd) -> OBSIDIAN_VAULT
+// override -> innermost configured vault containing opts.targetPath ->
+// the one containing opts.cwd. Returns an absolute path or null.
+function resolveVaultDir(vaultArg, cfg = null, opts = {}) {
+  const env = opts.env || process.env;
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const resolveAdhoc = (p) => {
+    const expanded = expandHome(String(p), opts);
+    return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd, expanded);
+  };
+  if (vaultArg) {
+    const byName = findVaultByName(cfg, vaultArg);
+    if (byName) {
+      const found = vaultPathOf(byName, cfg || {}, opts);
+      if (found) return found;
+    }
+    return resolveAdhoc(vaultArg);
+  }
+  const envVault = typeof env.OBSIDIAN_VAULT === 'string' ? env.OBSIDIAN_VAULT.trim() : '';
+  if (envVault) return resolveAdhoc(envVault);
+  const candidates = candidateVaultPaths(cfg, opts, env);
+  if (opts.targetPath) {
+    const targetAbs = path.isAbsolute(String(opts.targetPath))
+      ? path.resolve(String(opts.targetPath)) : path.resolve(cwd, String(opts.targetPath));
+    const hit = findVaultForPath(targetAbs, candidates);
+    if (hit) return hit;
+  }
+  return findVaultForPath(cwd, candidates);
+}
+
 module.exports = {
   REPO_ROOT,
   CONFIG_DIR,
@@ -209,7 +385,11 @@ module.exports = {
   LOCAL_CONFIG_EXAMPLE_FILE,
   CANONICAL_RULES_DATA,
   CANONICAL_RULES_PATH: CANONICAL_RULES_DATA,
+  SECRETS_TEMPLATE_FILE,
   NO_VAULTS_MESSAGE,
+  homeDirOf,
+  appConfigDir,
+  toPosixPath,
   expandHome,
   expandTilde,
   resolveRootPath,
@@ -220,8 +400,11 @@ module.exports = {
   assertVaultsConfigured,
   vaultPaths,
   loadVaultPaths,
+  loadHookVaultPaths,
   pathKey,
   isPathInside,
   findVaultForPath,
   findVaultByName,
+  resolveMachineRole,
+  resolveVaultDir,
 };

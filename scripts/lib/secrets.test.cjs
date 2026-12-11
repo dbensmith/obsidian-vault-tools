@@ -269,3 +269,86 @@ describe('e2eeSecretName and redactSecrets', () => {
     );
   });
 });
+
+describe('wave-1 secrets additions (CORE-2/3/14)', () => {
+  const secretsLib = require('./secrets.cjs');
+
+  it('exports the single NAME_RE and the superset OP_AUTH_RE / isOpAuthError', () => {
+    assert.equal(secretsLib.NAME_RE.test('OBSIDIAN_EMAIL'), true);
+    assert.equal(secretsLib.NAME_RE.test('NOT A NAME'), false);
+    assert.equal(secretsLib.isOpAuthError('op: not signed in'), true);
+    assert.equal(secretsLib.isOpAuthError('account is locked'), true);
+    assert.equal(secretsLib.isOpAuthError('Unauthorized'), true);
+    assert.equal(secretsLib.isOpAuthError('some other failure'), false);
+    assert.equal(secretsLib.isOpAuthError('not signed in'), true, 'sign ?in alone would miss this');
+  });
+
+  it('single-sources account secret names and the E2EE prefix', () => {
+    assert.deepEqual(secretsLib.ACCOUNT_SECRET_NAMES, ['OBSIDIAN_EMAIL', 'OBSIDIAN_PASSWORD', 'OBSIDIAN_MFA']);
+    assert.equal(secretsLib.E2EE_SECRET_PREFIX, 'OBSIDIAN_E2EE_');
+    assert.equal(e2eeSecretName('Notes'), `${secretsLib.E2EE_SECRET_PREFIX}NOTES`);
+  });
+
+  it('redactOpRefs replaces references with the requested replacement', () => {
+    const text = `failed reading ${REFS.OBSIDIAN_PASSWORD} today`;
+    assert.equal(secretsLib.redactOpRefs(text), 'failed reading op://*** today');
+    assert.equal(secretsLib.redactOpRefs(text, '***'), 'failed reading *** today');
+    assert.equal(
+      secretsLib.sanitizeErrorText(`failed ${REFS.OBSIDIAN_PASSWORD}`, [], null),
+      'failed op://***',
+    );
+  });
+
+  it('runOpCommand delegates to an injected opRun and normalizes', () => {
+    const seen = [];
+    const r = secretsLib.runOpCommand(['item', 'list'], {
+      opRun: (cmd, args) => { seen.push([cmd, ...args]); return { status: 0, stdout: '[{"id":1}]\n' }; },
+    });
+    assert.deepEqual(seen, [['op', 'item', 'list']]);
+    assert.equal(r.status, 0);
+    assert.equal(r.out, '[{"id":1}]');
+  });
+
+  it('runOpCommand uses the injected spawnSync when no opRun is given', () => {
+    const seen = [];
+    const r = secretsLib.runOpCommand(['--version'], {
+      spawnSync: (cmd, args) => { seen.push([cmd, ...args]); return { status: 0, stdout: 'op 9.9.9', stderr: '' }; },
+    });
+    assert.deepEqual(seen, [['op', '--version']]);
+    assert.equal(r.stdout, 'op 9.9.9');
+  });
+
+  it('adaptSecrets synthesizes resolveBatch from a getSecret-only object', () => {
+    const adapted = secretsLib.adaptSecrets({
+      getSecret: (name) => (name === 'A' ? 'value-a' : ''),
+    });
+    assert.deepEqual(adapted.resolveBatch(['A', 'B']), { A: 'value-a', B: null });
+    assert.equal(adapted.getSecretRef('A'), null, 'missing getSecretRef is a null stub');
+    assert.equal(adapted.hasSecret('A'), true);
+    assert.equal(adapted.hasSecret('B'), false);
+  });
+
+  it('adaptSecrets synthesizes getSecret from a resolveBatch-only object', () => {
+    const adapted = secretsLib.adaptSecrets({
+      resolveBatch: (names) => Object.fromEntries(names.map((n) => [n, n === 'A' ? 'value-a' : null])),
+    });
+    assert.equal(adapted.getSecret('A'), 'value-a');
+    assert.equal(adapted.getSecret('B'), null);
+    assert.equal(typeof adapted.getSecretRef, 'function');
+  });
+
+  it('adaptSecrets passes a full createSecrets result through and unwraps {secrets}', () => {
+    const inner = createSecrets({ env: { A: 'plain-a' }, template: {} });
+    const adapted = secretsLib.adaptSecrets({ secrets: inner });
+    assert.equal(adapted.getSecret('A'), 'plain-a');
+    assert.equal(adapted.getSecretRef('MISSING'), null);
+  });
+
+  it('adaptSecrets delegates construction opts to createSecrets', () => {
+    const adapted = secretsLib.adaptSecrets({
+      env: { A: 'plain-a' },
+      template: { B: 'plain-b' },
+    });
+    assert.deepEqual(adapted.resolveBatch(['A', 'B', 'C']), { A: 'plain-a', B: 'plain-b', C: null });
+  });
+});

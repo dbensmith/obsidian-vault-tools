@@ -32,39 +32,70 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { REPO_ROOT } = require('./config.cjs');
+const processLib = require('./process.cjs');
+const { SECRETS_TEMPLATE_FILE } = require('./config.cjs');
 
-const TEMPLATE_FILE = path.join(REPO_ROOT, 'config', 'secrets.env.tpl');
+const TEMPLATE_FILE = SECRETS_TEMPLATE_FILE;
 const DEFAULT_TEMPLATE_FILE = TEMPLATE_FILE;
 const BATCH_HELPER = path.join(__dirname, 'secrets-batch-helper.cjs');
 const OP_PREFIX = 'op://';
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// Superset auth/locked hint (CORE-2): the config-init/config-check variant.
+// `sign ?in` alone misses "not signed in", so it must not be the pattern.
+const OP_AUTH_RE = /not signed in|sign ?in|locked|session|unauthori[sz]ed|authenticat/i;
+const ACCOUNT_SECRET_NAMES = ['OBSIDIAN_EMAIL', 'OBSIDIAN_PASSWORD', 'OBSIDIAN_MFA'];
+const E2EE_SECRET_PREFIX = 'OBSIDIAN_E2EE_';
 
 function isOpRef(value) {
   return typeof value === 'string' && value.startsWith(OP_PREFIX);
 }
 
-// Normalise the three runner result shapes used in this repo (spawnSync, the
-// common.cjs `run` wrapper, and test fakes) to { status, out, error }.
+// Normalise runner results via the one shared normaliser (lib/process.cjs),
+// untrimmed to preserve this module's historical `out` semantics.
 function normalizeRunResult(r) {
-  if (!r || typeof r !== 'object') return { status: -1, out: '', error: null };
-  const status = r.error ? -1 : (r.status === undefined || r.status === null ? -1 : r.status);
-  let out = '';
-  if (typeof r.out === 'string') out = r.out;
-  else out = `${r.stdout || ''}${r.stderr || ''}`;
-  return { status, out, error: r.error || null };
+  return processLib.normalizeRunResult(r, { trim: false });
 }
 
 // Default low-level runner for the single `op run` process. Injectable via
-// createSecrets({ opRun }) or createSecrets({ run }) (spawnSync-shaped).
+// createSecrets({ opRun }) or createSecrets({ run }) (spawnSync-shaped), or
+// opts.spawnSync here.
 function defaultOpRun(cmd, args, opts = {}) {
-  const runFn = opts.run || spawnSync;
-  const r = runFn(cmd, args, {
-    encoding: 'utf8',
+  if (typeof opts.run === 'function') {
+    return normalizeRunResult(opts.run(cmd, args, {
+      encoding: 'utf8',
+      timeout: opts.timeout || 120000,
+      windowsHide: true,
+    }));
+  }
+  return processLib.runSync(cmd, args, {
     timeout: opts.timeout || 120000,
-    windowsHide: true,
+    spawnSync: opts.spawnSync || spawnSync,
+    trim: false,
   });
-  return normalizeRunResult(r);
+}
+
+// Run one `op` command through the shared layer (CORE-2). opts.opRun, when
+// given, is the injected spawnSync-shaped runner; otherwise lib/process
+// runSync spawns (opts.spawnSync injectable for tests).
+function runOpCommand(args, opts = {}) {
+  if (typeof opts.opRun === 'function') {
+    return processLib.normalizeRunResult(
+      opts.opRun('op', args, { timeout: opts.timeout || 120000 }),
+    );
+  }
+  return processLib.runSync('op', args, {
+    cwd: opts.cwd,
+    env: opts.env,
+    input: opts.input,
+    timeout: opts.timeout,
+    encoding: opts.encoding,
+    spawnSync: opts.spawnSync,
+    trim: opts.trim,
+  });
+}
+
+function isOpAuthError(text) {
+  return OP_AUTH_RE.test(String(text === null || text === undefined ? '' : text));
 }
 
 // Parse the dotenv subset used by secrets.env.tpl: KEY=VALUE lines, blank and
@@ -96,7 +127,7 @@ const parseEnvTemplate = parseSecretsTemplate;
 // Environment variable name holding a vault folder's E2EE password:
 // folder upper-cased, every non-alphanumeric character replaced by `_`.
 function e2eeSecretName(folder) {
-  return `OBSIDIAN_E2EE_${String(folder || '').toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+  return `${E2EE_SECRET_PREFIX}${String(folder || '').toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
 }
 
 function redactSecrets(text, secrets) {
@@ -107,13 +138,19 @@ function redactSecrets(text, secrets) {
   return out;
 }
 
+// Replace every op:// reference in text (lint-then-sync variant passes
+// '***'; the default here is the 'op://***' this module has always used).
+function redactOpRefs(text, replacement = 'op://***') {
+  return String(text == null ? '' : text).replace(/op:\/\/[^\s"']+/g, replacement);
+}
+
 function sanitizeErrorText(text, refs, tmpFile) {
   let out = String(text == null ? '' : text);
   for (const ref of refs || []) {
     if (ref) out = out.split(ref).join('op://***');
   }
   if (tmpFile) out = out.split(tmpFile).join('<temp env file>');
-  out = out.replace(/op:\/\/[^\s"']+/g, 'op://***');
+  out = redactOpRefs(out);
   return out.trim().slice(0, 300);
 }
 
@@ -231,7 +268,7 @@ function createSecrets(opts = {}) {
       }
       if (result.error || result.status !== 0) {
         const detail = sanitizeErrorText(result.out || (result.error && result.error.message) || '', Object.values(opRefs), tmpFile);
-        const hint = /sign ?in|locked|session|unauthori[sz]ed|authenticat/i.test(detail)
+        const hint = isOpAuthError(detail)
           ? ' (1Password is locked or `op` is not signed in)'
           : '';
         const batchError = new Error(`failed to resolve secret(s) ${opNames.join(', ')} via 1Password (one \`op run\`)${hint}${detail ? `: ${detail}` : ''}`);
@@ -286,6 +323,75 @@ function createSecrets(opts = {}) {
   return { getSecret, getSecretRef, hasSecret, resolveBatch, template, templatePath };
 }
 
+// One coercion from anything secrets-shaped to a full secrets object
+// (CORE-3/SETUP-1, replacing common.makeSecrets, setup normalizeSecrets/
+// secretsFor, and the duplicated batch-or-loop fallbacks). Input may be:
+//   - a createSecrets() result (or any object with getSecret/getSecretRef/
+//     resolveBatch functions): missing members are synthesized --
+//     resolveBatch loops getSecret with ''/null -> null coercion,
+//     getSecret delegates to resolveBatch([name]) catching errors to null,
+//     and a missing getSecretRef is a stub returning null (so callers
+//     checking `ref === null` fall back to the resolved value instead of
+//     reporting "not configured" for a {getSecret}-only fake);
+//   - { secrets: {...} }: unwrapped, then treated as above;
+//   - construction opts ({env, template, templateText, templatePath,
+//     runBatch, opRun, run, ...}) with no functions: delegated to
+//     createSecrets(). Empty/null input likewise yields createSecrets({}).
+// Always returns { getSecret, getSecretRef, hasSecret, resolveBatch }.
+function adaptSecrets(deps = {}) {
+  const source = deps && typeof deps === 'object' ? deps : {};
+  const input = source.secrets && typeof source.secrets === 'object' ? source.secrets : source;
+  const hasFn = (k) => typeof input[k] === 'function';
+  if (hasFn('getSecret') || hasFn('getSecretRef') || hasFn('resolveBatch')) {
+    const baseGetSecret = hasFn('getSecret') ? input.getSecret : null;
+    const baseGetSecretRef = hasFn('getSecretRef') ? input.getSecretRef : null;
+    const baseResolveBatch = hasFn('resolveBatch') ? input.resolveBatch : null;
+    const getSecretRef = baseGetSecretRef || (() => null);
+    const resolveBatch = baseResolveBatch || ((names, callOpts = {}) => {
+      const out = {};
+      for (const n of names || []) {
+        const name = String(n);
+        let v = null;
+        try { v = baseGetSecret ? baseGetSecret(name, callOpts) : null; } catch { v = null; }
+        out[name] = v === undefined || v === null || v === '' ? null : String(v);
+      }
+      return out;
+    });
+    const getSecret = baseGetSecret || ((name, callOpts = {}) => {
+      try {
+        const v = resolveBatch([name], callOpts)[name];
+        return v === undefined || v === null || v === '' ? null : String(v);
+      } catch { return null; }
+    });
+    const hasSecret = hasFn('hasSecret') ? input.hasSecret : (name, callOpts = {}) => {
+      try {
+        if (baseGetSecretRef) return getSecretRef(name, callOpts) !== null;
+        const v = getSecret(name, callOpts);
+        return v !== null && v !== undefined && v !== '';
+      } catch { return false; }
+    };
+    return { getSecret, getSecretRef, hasSecret, resolveBatch };
+  }
+  const created = createSecrets({
+    env: source.env,
+    templatePath: source.templatePath,
+    template: source.template,
+    templateText: source.templateText,
+    runBatch: source.runBatch,
+    opRun: source.opRun,
+    run: source.run,
+    tmpDir: source.tmpDir,
+    timeout: source.timeout,
+    helperPath: source.helperPath,
+  });
+  return {
+    getSecret: created.getSecret,
+    getSecretRef: created.getSecretRef,
+    hasSecret: created.hasSecret,
+    resolveBatch: created.resolveBatch,
+  };
+}
+
 const defaultSecrets = createSecrets();
 
 function getSecret(name, opts) {
@@ -306,14 +412,22 @@ module.exports = {
   SECRETS_TEMPLATE_FILE: TEMPLATE_FILE,
   BATCH_HELPER,
   OP_PREFIX,
+  NAME_RE,
+  OP_AUTH_RE,
+  ACCOUNT_SECRET_NAMES,
+  E2EE_SECRET_PREFIX,
   isOpRef,
+  isOpAuthError,
   parseSecretsTemplate,
   parseEnvTemplate,
   e2eeSecretName,
   redactSecrets,
+  redactOpRefs,
   sanitizeErrorText,
   parseBatchOutput,
   createSecrets,
+  adaptSecrets,
+  runOpCommand,
   getSecret,
   getSecretRef,
   resolveBatch,

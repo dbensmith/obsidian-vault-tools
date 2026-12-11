@@ -161,3 +161,171 @@ describe('vault helpers', () => {
     assert.deepEqual(lib.loadVaultPaths({ configFile: path.join(root, 'missing.json'), env: {} }), []);
   });
 });
+
+describe('homeDirOf / appConfigDir (wave-1 additions)', () => {
+  const cfgLib = require('./config.cjs');
+
+  it('homeDirOf accepts homedir, homeDir, home, and functions', () => {
+    assert.equal(cfgLib.homeDirOf({ homedir: '/home/user' }), '/home/user');
+    assert.equal(cfgLib.homeDirOf({ homeDir: '/home/user' }), '/home/user');
+    assert.equal(cfgLib.homeDirOf({ home: '/home/user' }), '/home/user');
+    assert.equal(cfgLib.homeDirOf({ homedir: () => '/home/user' }), '/home/user');
+    assert.equal(cfgLib.homeDirOf({ homedir: '/first', home: '/second' }), '/first');
+  });
+
+  it('toPosixPath joins segments with forward slashes', () => {
+    assert.equal(cfgLib.toPosixPath(path.join('a', 'b c.md')), 'a/b c.md');
+    assert.equal(cfgLib.toPosixPath('plain.md'), 'plain.md');
+  });
+
+  it('appConfigDir follows platform conventions', () => {
+    assert.equal(
+      cfgLib.appConfigDir({ platform: 'win32', env: { APPDATA: 'C:\\Users\\user\\AppData\\Roaming' }, homedir: 'C:\\Users\\user' }),
+      'C:\\Users\\user\\AppData\\Roaming\\obsidian',
+    );
+    assert.equal(
+      cfgLib.appConfigDir({ platform: 'win32', env: {}, homedir: 'C:\\Users\\user' }),
+      'C:\\Users\\user\\AppData\\Roaming\\obsidian',
+    );
+    assert.equal(
+      cfgLib.appConfigDir({ platform: 'darwin', env: {}, homedir: '/Users/user' }),
+      '/Users/user/Library/Application Support/obsidian',
+    );
+    assert.equal(
+      cfgLib.appConfigDir({ platform: 'linux', env: { XDG_CONFIG_HOME: '/xdg' }, homedir: '/home/user' }),
+      '/xdg/obsidian',
+    );
+    assert.equal(
+      cfgLib.appConfigDir({ platform: 'linux', env: { XDG_CONFIG_HOME: '  ' }, homedir: '/home/user' }),
+      '/home/user/.config/obsidian',
+    );
+  });
+});
+
+describe('resolveMachineRole (wave-1 addition)', () => {
+  const cfgLib = require('./config.cjs');
+
+  it('defaults to desktop on Windows/macOS and headless on GUI-less Linux', () => {
+    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'win32', env: {}, local: {} }), 'desktop');
+    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'darwin', env: {}, local: {} }), 'desktop');
+    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: {}, local: {} }), 'headless');
+    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: { DISPLAY: ':0' }, local: {} }), 'desktop');
+  });
+
+  it('precedence: opts.role > env > local > cfg.role', () => {
+    assert.equal(
+      cfgLib.resolveMachineRole({ role: 'desktop' }, { role: 'headless', platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: 'desktop' }, local: { role: 'desktop' } }),
+      'headless',
+    );
+    assert.equal(
+      cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: 'headless' }, local: { role: 'desktop' } }),
+      'headless',
+    );
+    assert.equal(
+      cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: {}, local: { role: 'headless' } }),
+      'headless',
+    );
+    assert.equal(
+      cfgLib.resolveMachineRole({ role: 'headless' }, { platform: 'win32', env: {}, local: {} }),
+      'headless',
+    );
+  });
+
+  it('reads the local role file by path and falls through on malformed content', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-tools-role-'));
+    try {
+      const localFile = path.join(tmp, 'local.json');
+      fs.writeFileSync(localFile, JSON.stringify({ role: 'headless' }), 'utf8');
+      assert.equal(cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: {}, localPath: localFile }), 'headless');
+      fs.writeFileSync(localFile, '{malformed', 'utf8');
+      assert.equal(cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: {}, localPath: localFile }), 'desktop');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('resolveVaultDir and tiered findVaultByName (wave-1 additions)', () => {
+  const cfgLib = require('./config.cjs');
+  const root = path.resolve(os.tmpdir(), 'ovt-resolve-vault');
+  const notes = { folder: 'Notes', remoteVault: 'Notes Remote', path: path.join(root, 'Notes') };
+  const work = { folder: 'Work', remoteVault: 'Work', path: path.join(root, 'Work') };
+  const cfg = { rootPath: root, vaults: [notes, work] };
+
+  it('resolveVaultDir uses --vault by configured name (folder/remote, case-insensitive)', () => {
+    assert.equal(cfgLib.resolveVaultDir('Notes', cfg), notes.path);
+    assert.equal(cfgLib.resolveVaultDir('work', cfg), work.path);
+    assert.equal(cfgLib.resolveVaultDir('NOTES REMOTE', cfg), notes.path);
+  });
+
+  it('resolveVaultDir expands ~ for adhoc --vault paths against the injected home', () => {
+    assert.equal(
+      cfgLib.resolveVaultDir('~/Elsewhere', cfg, { env: {}, homedir: '/home/user' }),
+      path.resolve('/home/user/Elsewhere'),
+    );
+    assert.equal(
+      cfgLib.resolveVaultDir(path.join(root, 'Adhoc'), cfg, { env: {} }),
+      path.join(root, 'Adhoc'),
+    );
+  });
+
+  it('OBSIDIAN_VAULT is a single-vault override with ~ expanded, behind --vault only', () => {
+    assert.equal(
+      cfgLib.resolveVaultDir(null, cfg, { env: { OBSIDIAN_VAULT: '~/EnvVault' }, homedir: '/home/user', targetPath: path.join(work.path, 'a.md') }),
+      path.resolve('/home/user/EnvVault'),
+    );
+    assert.equal(
+      cfgLib.resolveVaultDir('Notes', cfg, { env: { OBSIDIAN_VAULT: path.join(root, 'EnvVault') } }),
+      notes.path,
+    );
+  });
+
+  it('falls back to the configured vault containing targetPath, then cwd, else null', () => {
+    assert.equal(
+      cfgLib.resolveVaultDir(null, cfg, { env: {}, targetPath: path.join(notes.path, 'sub', 'a.md'), cwd: path.join(root, 'nowhere') }),
+      notes.path,
+    );
+    assert.equal(
+      cfgLib.resolveVaultDir(null, cfg, { env: {}, cwd: path.join(work.path, 'sub') }),
+      work.path,
+    );
+    assert.equal(cfgLib.resolveVaultDir(null, cfg, { env: {}, cwd: path.join(root, 'nowhere') }), null);
+    // Relative targets resolve against the injected cwd.
+    assert.equal(
+      cfgLib.resolveVaultDir(null, cfg, { env: {}, targetPath: 'a.md', cwd: path.join(notes.path, 'sub') }),
+      notes.path,
+    );
+  });
+
+  it('findVaultByName tiers exact folder above another vault\'s remote name', () => {
+    const colliding = {
+      vaults: [
+        { folder: 'Other', remoteVault: 'Notes', path: path.join(root, 'Other') },
+        { folder: 'Notes', remoteVault: 'Other Remote', path: path.join(root, 'Notes') },
+      ],
+    };
+    assert.equal(cfgLib.findVaultByName(colliding, 'Notes').folder, 'Notes');
+    assert.equal(cfgLib.findVaultByName(colliding, 'notes').folder, 'Notes');
+  });
+
+  it('loadHookVaultPaths unions OBSIDIAN_VAULT (expanded) with configured and extra vaults', () => {
+    const scratch = path.join(root, 'Scratch');
+    const extra = path.join(root, 'Extra');
+    const env = {
+      OBSIDIAN_VAULT: '~/Scratch',
+      OBSIDIAN_LINT_EXTRA_VAULTS: extra,
+    };
+    const paths = cfgLib.loadHookVaultPaths({
+      env,
+      homedir: root,
+      tracked: { root, vaults: [] },
+      local: { vaults: [{ folder: 'Notes' }, { folder: 'Work' }] },
+    });
+    assert.deepEqual(paths, [notes.path, work.path, extra, path.join(root, 'Scratch')]);
+    // Plain loadVaultPaths ignores OBSIDIAN_VAULT (unchanged semantics).
+    assert.deepEqual(
+      cfgLib.loadHookVaultPaths({ env: { OBSIDIAN_VAULT: '' }, configFile: path.join(root, 'missing.json') }),
+      [],
+    );
+  });
+});
