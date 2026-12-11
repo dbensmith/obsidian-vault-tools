@@ -3,7 +3,8 @@
 //
 // Templates live in systemd/ at the repo root, with {{placeholders}} that
 // are substituted when `mise run setup` (headless role) installs them into
-// ~/.config/systemd/user/. The node binary is resolved exactly as for the
+// $XDG_CONFIG_HOME/systemd/user/ (default ~/.config/systemd/user/). The
+// node binary is resolved exactly as for the
 // agent hooks (scripts/lib/process.cjs resolveNode: mise's stable install
 // path, then `mise which node`, then the running node), so the unit does
 // not depend on a login shell or a hard-coded install path.
@@ -19,7 +20,6 @@ const path = require('node:path');
 const configLib = require('../lib/config.cjs');
 const fsLib = require('../lib/fs.cjs');
 const processLib = require('../lib/process.cjs');
-const cliLib = require('../lib/cli.cjs');
 
 const REPO_ROOT = configLib.REPO_ROOT;
 const SYSTEMD_TEMPLATE_DIR = path.join(REPO_ROOT, 'systemd');
@@ -42,7 +42,7 @@ function runCmd(opts, cmd, args) {
   try {
     return processLib.normalizeRunResult(runner(cmd, args, {}));
   } catch (err) {
-    return { status: -1, out: cliLib.errorText(err) };
+    return { status: -1, out: fsLib.errorText(err) };
   }
 }
 
@@ -107,7 +107,7 @@ function readTemplate(name, opts, overrideKey) {
   try {
     return fs.readFileSync(file, 'utf8');
   } catch (err) {
-    throw new Error(`cannot read systemd template ${file}: ${cliLib.errorText(err)}`);
+    throw new Error(`cannot read systemd template ${file}: ${fsLib.errorText(err)}`);
   }
 }
 
@@ -187,11 +187,10 @@ function renderUnits(opts = {}) {
 // ---------------------------------------------------------------------------
 function systemdUserDir(opts = {}) {
   if (opts.systemdUserDir) return opts.systemdUserDir;
-  const env = envOf(opts);
-  const configHome = (typeof env.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim())
-    ? env.XDG_CONFIG_HOME.trim()
-    : path.join(configLib.homeDirOf({ homedir: opts.homedir }), '.config');
-  return path.join(configHome, 'systemd', 'user');
+  // $XDG_CONFIG_HOME/systemd/user when set (blank falls back), else
+  // ~/.config/systemd/user — via lib/config's machineBaseDir('config').
+  const p = (opts.platform || process.platform) === 'win32' ? path.win32 : path.posix;
+  return p.join(configLib.machineBaseDir('config', opts), 'systemd', 'user');
 }
 
 function isSystemdRunning(opts = {}) {
@@ -253,7 +252,7 @@ function ensureSystemdTimer(opts = {}) {
 
   if (!isSystemdRunning(opts)) {
     return {
-      status: 'skipped',
+      status: 'skip',
       check,
       systemdRunning: false,
       reason: 'systemd is not running; skipping headless sync timer '
@@ -275,7 +274,7 @@ function ensureSystemdTimer(opts = {}) {
       status: 'fail',
       check,
       systemdRunning: true,
-      reasons: [cliLib.errorText(err)],
+      reasons: [fsLib.errorText(err)],
       driftReasons: [],
       files: [],
       changedFiles: [],
@@ -310,7 +309,7 @@ function ensureSystemdTimer(opts = {}) {
     try {
       fsLib.writeAtomic(file, desired);
     } catch (err) {
-      failures.push(`could not write ${file}: ${cliLib.errorText(err)}`);
+      failures.push(`could not write ${file}: ${fsLib.errorText(err)}`);
       files.push({ name, path: file, status: 'fail', changed: false });
       continue;
     }

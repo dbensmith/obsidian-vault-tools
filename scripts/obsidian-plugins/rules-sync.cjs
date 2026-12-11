@@ -13,44 +13,33 @@
 //             from canonical (as opposed to missing), report it and push the canonical copy.
 //   --relint  After pushing any rule change, run `obsidian-lint.cjs --all` once via the CLI.
 
-const fs = require('node:fs');
-const c = require('../obsidian-sync/common.cjs');
 const configLib = require('../lib/config.cjs');
 const cliLib = require('../lib/cli.cjs');
 const processLib = require('../lib/process.cjs');
-const { deployLinterRules, LINTER_DATA_REL } = require('./deploy.cjs');
+const { deployLinterRules, readCanonicalRules } = require('./deploy.cjs');
 
-const CANONICAL_REL = LINTER_DATA_REL;
 const CANONICAL_RULES_DATA = configLib.CANONICAL_RULES_DATA;
 
-// The one canonical-path option is `canonicalPath` (an absolute file), or a
-// bare string passed instead of an options object.
+// The one canonical-path option is `canonicalPath` (an absolute file).
 function resolveCanonicalPath(opts = {}) {
-  if (typeof opts === 'string') return opts;
   return opts.canonicalPath || CANONICAL_RULES_DATA;
 }
 
-function readCanonical(canonicalPath) {
-  try {
-    return fs.readFileSync(canonicalPath);
-  } catch {
-    throw new Error(`Canonical Linter data.json missing: ${canonicalPath}`);
-  }
-}
-
-function checkLinterRulesSync(cfg = c.loadConfig(), opts = {}) {
+function checkLinterRulesSync(cfg = configLib.loadConfig(), opts = {}) {
   const canonicalPath = resolveCanonicalPath(opts);
-  const canonicalBuf = readCanonical(canonicalPath);
+  // Read the canonical file once for every vault (deployLinterRules
+  // otherwise re-reads it per vault, and again when pushing).
+  const canonicalBuf = readCanonicalRules(canonicalPath);
 
   const results = [];
   for (const v of cfg.vaults || []) {
-    const { status, targetPath } = deployLinterRules(v.path, { check: true, canonicalPath });
+    const { status, targetPath } = deployLinterRules(v.path, { check: true, canonicalPath, canonicalBuf });
     results.push({ folder: v.folder, path: v.path, targetPath, status });
   }
   return { canonicalPath, canonicalBuf, results };
 }
 
-async function syncLinterRules(cfg = c.loadConfig(), opts = {}) {
+async function syncLinterRules(cfg = configLib.loadConfig(), opts = {}) {
   const check = Boolean(opts.check);
   const relint = Boolean(opts.relint);
 
@@ -64,7 +53,7 @@ async function syncLinterRules(cfg = c.loadConfig(), opts = {}) {
     // Push missing copies first, then diverged ones (the historical
     // `pushed` order); the writes themselves go through deployLinterRules.
     for (const r of [...missing, ...diverged]) {
-      deployLinterRules(r.path, { check: false, canonicalPath });
+      deployLinterRules(r.path, { check: false, canonicalPath, canonicalBuf });
       pushed.push(r.folder);
     }
   }
@@ -110,7 +99,7 @@ async function main(argv) {
   }
   const check = parsed.flags.check;
   const relint = parsed.flags.relint;
-  const cfg = c.loadConfig();
+  const cfg = configLib.loadConfig();
   if (!cfg.vaults || cfg.vaults.length === 0) {
     console.error(configLib.NO_VAULTS_MESSAGE);
     return 2;
@@ -146,7 +135,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  CANONICAL_REL,
   checkLinterRulesSync,
   syncLinterRules,
 };

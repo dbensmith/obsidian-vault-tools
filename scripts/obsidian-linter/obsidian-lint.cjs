@@ -17,7 +17,6 @@
 // Exit codes: 0 ok, 1 --check found changes, 2 error (e.g. invalid YAML or CLI failure).
 
 const fs = require('node:fs');
-const path = require('node:path');
 const obsidianApp = require('../obsidian-app.cjs');
 
 const configLib = require('../lib/config.cjs');
@@ -27,12 +26,12 @@ const { parseEvalOutput } = require('../lib/obsidian-eval.cjs');
 const { formatLintResult } = require('../lib/lint-result.cjs');
 const {
   isMarkdownPath,
-  isHiddenRel,
   toVaultRel,
+  isOutsideVaultRel,
   collectTargetFiles,
-  collectChangedMdInVault,
+  resolveHookTargets,
 } = require('../lib/vault-files.cjs');
-const { extractHookFilePaths } = require('../lib/hook-payload.cjs');
+const { parseHookPayloadText } = require('../lib/hook-payload.cjs');
 
 const LINT_FALLBACK = configLib.LINTER_HEADLESS_SCRIPT;
 const EVAL_BATCH_SIZE = 40;
@@ -46,19 +45,8 @@ const {
   findObsidianCli,
   runObsidianCli,
   ensureObsidianRunning,
+  findRegisteredVault,
 } = obsidianApp;
-
-function findRegisteredVault(vaultDir, obsJson = readObsidianJson()) {
-  if (!obsJson || !obsJson.vaults || typeof obsJson.vaults !== 'object') return null;
-  const targetKey = configLib.pathKey(vaultDir);
-  for (const [id, entry] of Object.entries(obsJson.vaults)) {
-    if (!entry || !entry.path) continue;
-    if (configLib.pathKey(entry.path) === targetKey) {
-      return { id, path: path.resolve(entry.path), name: path.basename(entry.path), open: Boolean(entry.open) };
-    }
-  }
-  return null;
-}
 
 // Vault-relative .md paths for the CLI backend. Targets resolve cwd-first
 // (vault-relative fallback), matching lint.cjs and the mise task docs;
@@ -69,7 +57,7 @@ function collectTargetRelPaths(vaultDir, targets) {
   const seen = new Set();
   for (const abs of absList) {
     const rel = toVaultRel(vaultDir, abs);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || isHiddenRel(rel)) continue;
+    if (isOutsideVaultRel(rel)) continue;
     if (!isMarkdownPath(rel)) continue;
     if (!seen.has(rel)) {
       seen.add(rel);
@@ -86,7 +74,8 @@ function openVaultUri(vaultDir, opts = {}) {
 function ensureVaultLinterReady(cliPath, vaultName, vaultDir, opts = {}) {
   const runner = opts.runCli || runObsidianCli;
   const wait = opts.sleep || processLib.sleep;
-  const readyCode = 'JSON.stringify({meta:!!app.metadataCache.initialized,linter:!!app.plugins?.plugins?.["obsidian-linter"],ver:app.plugins?.plugins?.["obsidian-linter"]?.manifest?.version||""})';
+  const pluginIdJson = JSON.stringify(configLib.LINTER_PLUGIN_ID);
+  const readyCode = `JSON.stringify({meta:!!app.metadataCache.initialized,linter:!!app.plugins?.plugins?.[${pluginIdJson}],ver:app.plugins?.plugins?.[${pluginIdJson}]?.manifest?.version||""})`;
 
   const probe = () => {
     const r = runner(cliPath, [`vault=${vaultName}`, 'eval', `code=${readyCode}`], { timeout: 15000 });
@@ -124,10 +113,11 @@ function ensureVaultLinterReady(cliPath, vaultName, vaultDir, opts = {}) {
 }
 
 function buildBatchLintEvalCode(relPaths, { check = false, diff = false } = {}) {
+  const pluginIdJson = JSON.stringify(configLib.LINTER_PLUGIN_ID);
   const pathsJson = JSON.stringify(relPaths);
   const checkLit = check ? 'true' : 'false';
   const diffLit = diff ? 'true' : 'false';
-  return `(async()=>{const p=app.plugins.plugins["obsidian-linter"];if(!p)throw new Error("obsidian-linter plugin not loaded");const paths=${pathsJson};const check=${checkLit};const wantDiff=${diffLit};const targets=new Set(paths);const changed=[];const diffs={};const errors=[];let considered=0;const origModify=app.vault.modify.bind(app.vault);if(check){app.vault.modify=async(file,data,opts)=>{if(file&&targets.has(file.path)){changed.push(file.path);if(wantDiff)diffs[file.path]={after:data};return;}return origModify(file,data,opts);};}try{for(const rel of paths){const f=app.vault.getAbstractFileByPath(rel);if(!f||!p.isMarkdownFile(f)||p.shouldIgnoreFile(f))continue;considered++;const before=(check&&wantDiff)||!check?await app.vault.read(f):null;try{await p.runLinterFile(f);if(!check){const after=await app.vault.read(f);if(after!==before){changed.push(rel);if(wantDiff)diffs[rel]={before,after};}}else if(wantDiff&&diffs[rel]){diffs[rel].before=before;}}catch(e){errors.push(rel+": "+(e&&e.message?e.message:String(e)));}}}finally{if(check)app.vault.modify=origModify;}return JSON.stringify({considered,changed,diffs,errors,version:p.manifest?.version||""});})()`;
+  return `(async()=>{const p=app.plugins.plugins[${pluginIdJson}];if(!p)throw new Error(${pluginIdJson}+" plugin not loaded");const paths=${pathsJson};const check=${checkLit};const wantDiff=${diffLit};const targets=new Set(paths);const changed=[];const diffs={};const errors=[];let considered=0;const origModify=app.vault.modify.bind(app.vault);if(check){app.vault.modify=async(file,data,opts)=>{if(file&&targets.has(file.path)){changed.push(file.path);if(wantDiff)diffs[file.path]={after:data};return;}return origModify(file,data,opts);};}try{for(const rel of paths){const f=app.vault.getAbstractFileByPath(rel);if(!f||!p.isMarkdownFile(f)||p.shouldIgnoreFile(f))continue;considered++;const before=(check&&wantDiff)||!check?await app.vault.read(f):null;try{await p.runLinterFile(f);if(!check){const after=await app.vault.read(f);if(after!==before){changed.push(rel);if(wantDiff)diffs[rel]={before,after};}}else if(wantDiff&&diffs[rel]){diffs[rel].before=before;}}catch(e){errors.push(rel+": "+(e&&e.message?e.message:String(e)));}}}finally{if(check)app.vault.modify=origModify;}return JSON.stringify({considered,changed,diffs,errors,version:p.manifest?.version||""});})()`;
 }
 
 function lintVaultViaCli(vaultDir, relPaths, opts = {}) {
@@ -261,26 +251,17 @@ async function main(rawArgv = process.argv.slice(2)) {
   let targets = initialTargets;
 
   if (hook) {
-    const stdinText = await cliLib.readStdin();
-    let payload = null;
-    try { if (stdinText.trim()) payload = JSON.parse(stdinText); } catch { payload = null; }
-    const filePaths = extractHookFilePaths(payload).filter(isMarkdownPath);
-    if (filePaths.length && !sweep) {
-      const absList = filePaths.map((fp) => path.resolve(fp));
-      // Resolve the vault of the hook file itself (not the cwd-resolved
-      // vault computed above, which was the LINT-1 preservation bug).
-      const matched = configLib.resolveVaultDir(vaultArg, cfg, { targetPath: absList[0], cwd: process.cwd() });
-      if (!matched) return 0;
-      vaultDir = matched;
-      targets = absList;
-    } else {
-      const cwdCandidate = (payload && payload.cwd) || process.cwd();
-      const matched = configLib.resolveVaultDir(vaultArg, cfg, { cwd: cwdCandidate });
-      if (!matched) return 0;
-      vaultDir = matched;
-      targets = collectChangedMdInVault(vaultDir);
-      if (targets.length === 0) return 0;
-    }
+    // Shared --hook glue (lib/vault-files resolveHookTargets): resolves
+    // the vault of the hook file itself (not the cwd-resolved vault
+    // computed above, which was the LINT-1 preservation bug), else the
+    // changed-notes sweep. Null means nothing to lint (exit 0).
+    const payload = parseHookPayloadText(await cliLib.readStdin());
+    const resolved = resolveHookTargets({
+      payload, sweep, vaultArg, cfg, cwd: process.cwd(),
+    });
+    if (!resolved) return 0;
+    vaultDir = resolved.vault;
+    targets = resolved.targets;
   } else if (!vaultDir) {
     console.error(
       'obsidian-lint: could not determine the vault to lint — pass --vault <dir|name>, set OBSIDIAN_VAULT, ' +
@@ -336,10 +317,7 @@ async function runSingleVault(vaultDir, vaultLabel, opts) {
 }
 
 if (require.main === module) {
-  main().then((code) => process.exit(code), (err) => {
-    console.error(err && err.stack ? err.stack : String(err));
-    process.exit(2);
-  });
+  cliLib.runMain(() => main(), { errorExit: 2 }).then((code) => process.exit(code));
 }
 
 module.exports = {

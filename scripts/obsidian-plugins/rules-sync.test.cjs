@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { tmpDir, cleanupDir } = require('../lib/test-helpers.cjs');
-const { checkLinterRulesSync, syncLinterRules, CANONICAL_REL } = require('./rules-sync.cjs');
+const { checkLinterRulesSync, syncLinterRules } = require('./rules-sync.cjs');
+const { LINTER_DATA_REL } = require('./deploy.cjs');
 
 test('rules-sync pushes the canonical data.json to EVERY configured vault', async () => {
   const tmp = tmpDir('rules-sync-');
@@ -14,15 +15,15 @@ test('rules-sync pushes the canonical data.json to EVERY configured vault', asyn
     const work = path.join(tmp, 'Work');
     const archive = path.join(tmp, 'Archive');
     for (const dir of [notes, work, archive]) {
-      fs.mkdirSync(path.join(dir, path.dirname(CANONICAL_REL)), { recursive: true });
+      fs.mkdirSync(path.join(dir, path.dirname(LINTER_DATA_REL)), { recursive: true });
     }
 
     const canonicalFile = path.join(tmp, 'canonical-data.json');
     const canonical = '{"lintOnFileChange":true,"ruleConfigs":{}}\n';
     const diverged = '{"lintOnFileChange":false,"ruleConfigs":{}}\n';
     fs.writeFileSync(canonicalFile, canonical, 'utf8');
-    fs.writeFileSync(path.join(notes, CANONICAL_REL), diverged, 'utf8');
-    fs.writeFileSync(path.join(work, CANONICAL_REL), canonical, 'utf8');
+    fs.writeFileSync(path.join(notes, LINTER_DATA_REL), diverged, 'utf8');
+    fs.writeFileSync(path.join(work, LINTER_DATA_REL), canonical, 'utf8');
     // Archive has no data.json yet (missing, not diverged)
 
     const cfg = {
@@ -45,9 +46,9 @@ test('rules-sync pushes the canonical data.json to EVERY configured vault', asyn
     assert.deepEqual(res.diverged, ['Notes']);
     assert.deepEqual(res.missing, ['Archive']);
     assert.deepEqual(res.pushed, ['Archive', 'Notes']);
-    assert.equal(fs.readFileSync(path.join(notes, CANONICAL_REL), 'utf8'), canonical);
-    assert.equal(fs.readFileSync(path.join(work, CANONICAL_REL), 'utf8'), canonical);
-    assert.equal(fs.readFileSync(path.join(archive, CANONICAL_REL), 'utf8'), canonical);
+    assert.equal(fs.readFileSync(path.join(notes, LINTER_DATA_REL), 'utf8'), canonical);
+    assert.equal(fs.readFileSync(path.join(work, LINTER_DATA_REL), 'utf8'), canonical);
+    assert.equal(fs.readFileSync(path.join(archive, LINTER_DATA_REL), 'utf8'), canonical);
   } finally {
     cleanupDir(tmp);
   }
@@ -57,15 +58,15 @@ test('rules-sync --check reports drift without writing, and defaults to the repo
   const tmp = tmpDir('rules-sync-');
   try {
     const vault = path.join(tmp, 'Notes');
-    fs.mkdirSync(path.join(vault, path.dirname(CANONICAL_REL)), { recursive: true });
-    fs.writeFileSync(path.join(vault, CANONICAL_REL), '{"stale":true}\n', 'utf8');
+    fs.mkdirSync(path.join(vault, path.dirname(LINTER_DATA_REL)), { recursive: true });
+    fs.writeFileSync(path.join(vault, LINTER_DATA_REL), '{"stale":true}\n', 'utf8');
 
     const cfg = { vaults: [{ folder: 'Notes', path: vault }] };
     const res = await syncLinterRules(cfg, { check: true });
     assert.equal(res.status, 'drift');
     assert.deepEqual(res.diverged, ['Notes']);
     assert.deepEqual(res.pushed, []);
-    assert.equal(fs.readFileSync(path.join(vault, CANONICAL_REL), 'utf8'), '{"stale":true}\n');
+    assert.equal(fs.readFileSync(path.join(vault, LINTER_DATA_REL), 'utf8'), '{"stale":true}\n');
     // Default canonical path is this repo's tracked rules file
     assert.match(res.canonicalPath, /rules[/\\]obsidian-linter[/\\]data\.json$/);
   } finally {

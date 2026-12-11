@@ -30,9 +30,21 @@ describe('config merge (tracked + local)', () => {
   });
 
   it('missing local file means no vaults and localConfigPresent=false', () => {
-    const cfg = loadConfig({ tracked, local: null, homedir: 'C:\\Users\\user', hostname: 'test-host' });
-    assert.deepEqual(cfg.vaults, []);
-    assert.equal(cfg.localConfigPresent, false);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-tools-config-'));
+    try {
+      const trackedFile = path.join(tmp, 'sync.config.json');
+      fs.writeFileSync(trackedFile, JSON.stringify(tracked), 'utf8');
+      const cfg = loadConfig({
+        configFile: trackedFile,
+        localConfigFile: path.join(tmp, 'sync.config.local.json'),
+        homedir: 'C:\\Users\\user',
+        hostname: 'test-host',
+      });
+      assert.deepEqual(cfg.vaults, []);
+      assert.equal(cfg.localConfigPresent, false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('loads tracked + local files from disk and resolves vault paths', () => {
@@ -152,9 +164,18 @@ describe('vault helpers', () => {
 
   it('loadConfig accepts any number of vaults, including bare folder strings', () => {
     const many = Array.from({ length: 7 }, (_, i) => (i % 2 ? `Vault${i}` : { folder: `Vault${i}` }));
-    const loaded = loadConfig({ tracked: { root: root, vaults: [] }, local: { vaults: many } });
-    assert.equal(loaded.vaults.length, 7);
-    assert.deepEqual(loaded.vaults.map((v) => v.path), many.map((_, i) => path.join(root, `Vault${i}`)));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-tools-config-'));
+    try {
+      const trackedFile = path.join(tmp, 'sync.config.json');
+      const localFile = path.join(tmp, 'sync.config.local.json');
+      fs.writeFileSync(trackedFile, JSON.stringify({ root, vaults: [] }), 'utf8');
+      fs.writeFileSync(localFile, JSON.stringify({ vaults: many }), 'utf8');
+      const loaded = loadConfig({ configFile: trackedFile, localConfigFile: localFile });
+      assert.equal(loaded.vaults.length, 7);
+      assert.deepEqual(loaded.vaults.map((v) => v.path), many.map((_, i) => path.join(root, `Vault${i}`)));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('loadVaultPaths never throws on an unreadable config', () => {
@@ -209,11 +230,10 @@ describe('loadConfigSafe / vaultKey / script constants (wave-3 additions)', () =
   it('loadConfigSafe returns the loaded config when readable', async () => {
     const { withTmpDir } = require('./test-helpers.cjs');
     await withTmpDir('config-safe-', (root) => {
+      fs.writeFileSync(path.join(root, 'tracked.json'), JSON.stringify({ vaults: [{ folder: 'Notes' }] }), 'utf8');
       const cfg = cfgLib.loadConfigSafe({
         configFile: path.join(root, 'tracked.json'),
         localConfigFile: path.join(root, 'local.json'),
-        tracked: { vaults: [{ folder: 'Notes' }] },
-        local: null,
         homedir: '/home/user',
         hostname: 'test-host',
         repoRoot: root,
@@ -234,6 +254,8 @@ describe('loadConfigSafe / vaultKey / script constants (wave-3 additions)', () =
       });
       assert.deepEqual(cfg.vaults, []);
       assert.deepEqual(cfg.defaults, {});
+      assert.equal(cfg.role, 'auto');
+      assert.equal(cfg.root, cfgLib.DEFAULT_ROOT);
       assert.equal(cfg.deviceName, 'test-host (headless)');
       assert.equal(cfg.localConfigPresent, false);
       assert.ok(cfg.rootPath.endsWith(path.join('home', 'user', 'Obsidian')) || cfg.rootPath.includes('Obsidian'));
@@ -251,12 +273,54 @@ describe('loadConfigSafe / vaultKey / script constants (wave-3 additions)', () =
   it('single-sources the 1Password install URL, plugin id, and script paths', () => {
     assert.equal(cfgLib.OP_INSTALL_URL, 'https://developer.1password.com/docs/cli/get-started/');
     assert.equal(cfgLib.LINTER_PLUGIN_ID, 'obsidian-linter');
-    assert.ok(Object.isFrozen(cfgLib.SCRIPT_PATHS));
-    assert.equal(cfgLib.SCRIPT_PATHS.agentHook, cfgLib.AGENT_HOOK_SCRIPT);
-    assert.ok(cfgLib.SCRIPT_PATHS.agentHook.endsWith(path.join('scripts', 'hooks', 'agent-hook.cjs')));
-    assert.ok(cfgLib.SCRIPT_PATHS.obsidianLint.endsWith(path.join('scripts', 'obsidian-linter', 'obsidian-lint.cjs')));
-    assert.ok(cfgLib.SCRIPT_PATHS.linterHeadless.endsWith(path.join('scripts', 'obsidian-linter', 'lint.cjs')));
-    assert.ok(cfgLib.SCRIPT_PATHS.lintThenSync.endsWith(path.join('scripts', 'headless', 'lint-then-sync.cjs')));
+    assert.equal(cfgLib.SCRIPT_PATHS, undefined, 'the SCRIPT_PATHS alias is gone; the four constants are the API');
+    assert.ok(cfgLib.AGENT_HOOK_SCRIPT.endsWith(path.join('scripts', 'hooks', 'agent-hook.cjs')));
+    assert.ok(cfgLib.OBSIDIAN_LINT_SCRIPT.endsWith(path.join('scripts', 'obsidian-linter', 'obsidian-lint.cjs')));
+    assert.ok(cfgLib.LINTER_HEADLESS_SCRIPT.endsWith(path.join('scripts', 'obsidian-linter', 'lint.cjs')));
+    assert.ok(cfgLib.LINT_THEN_SYNC_SCRIPT.endsWith(path.join('scripts', 'headless', 'lint-then-sync.cjs')));
+  });
+
+  it('pins config/sync.config.json root to the one DEFAULT_ROOT constant', () => {
+    assert.equal(cfgLib.DEFAULT_ROOT, '~/Obsidian');
+    const tracked = JSON.parse(fs.readFileSync(path.join(cfgLib.REPO_ROOT, 'config', 'sync.config.json'), 'utf8'));
+    assert.equal(tracked.root, cfgLib.DEFAULT_ROOT);
+  });
+
+  it('trimmedEnvValue is the one blank-env trimmer', () => {
+    assert.equal(cfgLib.trimmedEnvValue({ X: '  /xdg  ' }, 'X'), '/xdg');
+    assert.equal(cfgLib.trimmedEnvValue({ X: '   ' }, 'X'), null);
+    assert.equal(cfgLib.trimmedEnvValue({}, 'X'), null);
+    assert.equal(cfgLib.trimmedEnvValue({ X: 42 }, 'X'), null);
+    assert.equal(cfgLib.trimmedEnvValue(null, 'X'), null);
+  });
+
+  it('machineBaseDir selects per-machine bases (trimmed env, injectable platform/homedir)', () => {
+    const win = { platform: 'win32', env: {}, homedir: 'C:\\Users\\user' };
+    assert.equal(cfgLib.machineBaseDir('roaming', win), 'C:\\Users\\user\\AppData\\Roaming');
+    assert.equal(
+      cfgLib.machineBaseDir('roaming', { ...win, env: { APPDATA: ' D:\\AppData ' } }),
+      'D:\\AppData',
+    );
+    assert.equal(cfgLib.machineBaseDir('state', win), 'C:\\Users\\user\\AppData\\Local');
+    assert.equal(cfgLib.machineBaseDir('cache', { ...win, env: { LOCALAPPDATA: '  ' } }), 'C:\\Users\\user\\AppData\\Local');
+    assert.equal(cfgLib.machineBaseDir('data', win), 'C:\\Users\\user\\AppData\\Local');
+    // XDG_DATA_HOME wins on every platform for the data kind (mise rule).
+    assert.equal(cfgLib.machineBaseDir('data', { ...win, env: { XDG_DATA_HOME: '/xdg-data' } }), '/xdg-data');
+
+    const linux = { platform: 'linux', env: {}, homedir: '/home/user' };
+    assert.equal(cfgLib.machineBaseDir('config', linux), '/home/user/.config');
+    assert.equal(cfgLib.machineBaseDir('roaming', linux), '/home/user/.config');
+    assert.equal(cfgLib.machineBaseDir('config', { ...linux, env: { XDG_CONFIG_HOME: ' /xdg ' } }), '/xdg');
+    assert.equal(cfgLib.machineBaseDir('state', linux), '/home/user/.local/state');
+    assert.equal(cfgLib.machineBaseDir('state', { ...linux, env: { XDG_STATE_HOME: '/xdg-state' } }), '/xdg-state');
+    assert.equal(cfgLib.machineBaseDir('data', linux), '/home/user/.local/share');
+    assert.equal(cfgLib.machineBaseDir('cache', linux), '/home/user/.cache');
+    assert.equal(cfgLib.machineBaseDir('cache', { ...linux, env: { XDG_CACHE_HOME: '/xdg-cache' } }), '/xdg-cache');
+    assert.equal(
+      cfgLib.machineBaseDir('config', { ...linux, env: { XDG_CONFIG_HOME: '   ' } }),
+      '/home/user/.config',
+    );
+    assert.throws(() => cfgLib.machineBaseDir('bogus', linux), /unknown machine base dir kind/);
   });
 });
 
@@ -264,39 +328,64 @@ describe('resolveMachineRole (wave-1 addition)', () => {
   const cfgLib = require('./config.cjs');
 
   it('defaults to desktop on Windows/macOS and headless on GUI-less Linux', () => {
-    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'win32', env: {}, local: {} }), 'desktop');
-    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'darwin', env: {}, local: {} }), 'desktop');
-    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: {}, local: {} }), 'headless');
-    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: { DISPLAY: ':0' }, local: {} }), 'desktop');
+    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'win32', env: {} }), 'desktop');
+    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'darwin', env: {} }), 'desktop');
+    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: {} }), 'headless');
+    assert.equal(cfgLib.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: { DISPLAY: ':0' } }), 'desktop');
   });
 
-  it('precedence: opts.role > env > local > cfg.role', () => {
+  it('precedence: explicit role > OBSIDIAN_MACHINE_ROLE > cfg.role > auto-detect', () => {
     assert.equal(
-      cfgLib.resolveMachineRole({ role: 'desktop' }, { role: 'headless', platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: 'desktop' }, local: { role: 'desktop' } }),
+      cfgLib.resolveMachineRole({ role: 'desktop' }, { role: 'headless', platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: 'desktop' } }),
       'headless',
     );
     assert.equal(
-      cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: 'headless' }, local: { role: 'desktop' } }),
+      cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: 'headless' } }),
       'headless',
     );
     assert.equal(
-      cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: {}, local: { role: 'headless' } }),
+      cfgLib.resolveMachineRole({ role: 'headless' }, { platform: 'win32', env: {} }),
       'headless',
     );
+    // A null/undefined explicit role (setup run without --role) and
+    // a blank env value both mean "not set" and fall through.
     assert.equal(
-      cfgLib.resolveMachineRole({ role: 'headless' }, { platform: 'win32', env: {}, local: {} }),
+      cfgLib.resolveMachineRole({ role: 'headless' }, { role: null, platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: '   ' } }),
       'headless',
     );
   });
 
-  it('reads the local role file by path and falls through on malformed content', () => {
+  it('invalid explicit role or env value throws a usage error instead of falling through', () => {
+    const { UsageError } = require('./cli.cjs');
+    assert.throws(
+      () => cfgLib.resolveMachineRole({ role: 'desktop' }, { role: 'bogus', platform: 'win32', env: {} }),
+      (err) => err instanceof UsageError && err.isUsageError && /invalid role "bogus"/.test(err.message),
+    );
+    assert.throws(
+      () => cfgLib.resolveMachineRole({ role: 'desktop' }, { role: '', platform: 'win32', env: {} }),
+      /invalid role/,
+    );
+    assert.throws(
+      () => cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: 'bogus' } }),
+      (err) => err instanceof UsageError && /invalid OBSIDIAN_MACHINE_ROLE "bogus"/.test(err.message),
+    );
+  });
+
+  it('ignores the legacy watchdog local.json role lookup (opts.local / opts.localPath)', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-tools-role-'));
     try {
       const localFile = path.join(tmp, 'local.json');
       fs.writeFileSync(localFile, JSON.stringify({ role: 'headless' }), 'utf8');
-      assert.equal(cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: {}, localPath: localFile }), 'headless');
-      fs.writeFileSync(localFile, '{malformed', 'utf8');
-      assert.equal(cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: {}, localPath: localFile }), 'desktop');
+      // Neither the file nor the legacy object option outranks cfg.role any more.
+      assert.equal(
+        cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: {}, localPath: localFile }),
+        'desktop',
+      );
+      assert.equal(
+        cfgLib.resolveMachineRole({ role: 'desktop' }, { platform: 'win32', env: {}, local: { role: 'headless' } }),
+        'desktop',
+      );
+      assert.equal(cfgLib.defaultLocalRoleFile, undefined);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -373,12 +462,22 @@ describe('resolveVaultDir and tiered findVaultByName (wave-1 additions)', () => 
       OBSIDIAN_VAULT: '~/Scratch',
       OBSIDIAN_LINT_EXTRA_VAULTS: extra,
     };
-    const paths = cfgLib.loadHookVaultPaths({
-      env,
-      homedir: root,
-      tracked: { root, vaults: [] },
-      local: { vaults: [{ folder: 'Notes' }, { folder: 'Work' }] },
-    });
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-tools-hook-paths-'));
+    let paths;
+    try {
+      const trackedFile = path.join(tmp, 'sync.config.json');
+      const localFile = path.join(tmp, 'sync.config.local.json');
+      fs.writeFileSync(trackedFile, JSON.stringify({ root, vaults: [] }), 'utf8');
+      fs.writeFileSync(localFile, JSON.stringify({ vaults: [{ folder: 'Notes' }, { folder: 'Work' }] }), 'utf8');
+      paths = cfgLib.loadHookVaultPaths({
+        env,
+        homedir: root,
+        configFile: trackedFile,
+        localConfigFile: localFile,
+      });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
     assert.deepEqual(paths, [notes.path, work.path, extra, path.join(root, 'Scratch')]);
     // Plain loadVaultPaths ignores OBSIDIAN_VAULT (unchanged semantics).
     assert.deepEqual(

@@ -8,9 +8,12 @@ const {
   createSecrets,
   e2eeSecretName,
   redactSecrets,
+  ACCOUNT_SECRET_NAMES,
+  E2EE_SECRET_PREFIX,
+  opFailureHint,
 } = require('./secrets.cjs');
 const { collect: collectBatch } = require('./secrets-batch-helper.cjs');
-const { tmpDir, cleanupDir, fakeRunBatch, collectLogs, opRef } = require('./test-helpers.cjs');
+const { tmpDir, cleanupDir, fakeRunBatch, collectLogs, opRef, makeVault } = require('./test-helpers.cjs');
 
 // Fake 1Password references use angle-bracket placeholder segments only.
 // (Reference-shaped literals are built by concatenation where a test needs a
@@ -333,5 +336,36 @@ describe('wave-1 secrets additions (CORE-2/3/14)', () => {
       template: { B: 'plain-b' },
     });
     assert.deepEqual(adapted.resolveBatch(['A', 'B', 'C']), { A: 'plain-a', B: 'plain-b', C: null });
+    assert.equal(adapted.hasSecret('A'), true, 'createSecrets results carry hasSecret too');
+    assert.equal(adapted.hasSecret('C'), false);
+  });
+
+  it('opFailureHint is the one install/sign-in hint', () => {
+    const enoent = Object.assign(new Error('spawn op ENOENT'), { code: 'ENOENT' });
+    assert.match(opFailureHint({ status: -1, error: enoent }), /was not found on PATH.*developer\.1password\.com/);
+    assert.match(opFailureHint({ status: 1, out: 'not signed in' }), /not signed in.*OP_SERVICE_ACCOUNT_TOKEN/);
+    assert.match(opFailureHint({ status: 1, out: 'account is locked' }), /locked/);
+    assert.equal(opFailureHint({ status: 1, out: 'some other failure' }), '');
+    assert.equal(opFailureHint({ status: 0 }), '');
+  });
+});
+
+describe('shipped example config', () => {
+  it('config/secrets.env.tpl.example names only lib-owned secret names', () => {
+    const examplePath = path.join(__dirname, '..', '..', 'config', 'secrets.env.tpl.example');
+    const parsed = parseSecretsTemplate(fs.readFileSync(examplePath, 'utf8'));
+    const tmp = tmpDir('vault-tools-example-');
+    try {
+      assert.deepEqual(
+        Object.keys(parsed),
+        [...ACCOUNT_SECRET_NAMES, e2eeSecretName(makeVault(tmp).folder)],
+      );
+    } finally { cleanupDir(tmp); }
+    for (const name of Object.keys(parsed)) {
+      assert.ok(ACCOUNT_SECRET_NAMES.includes(name) || name.startsWith(E2EE_SECRET_PREFIX), name);
+    }
+    for (const value of Object.values(parsed)) {
+      assert.match(value, /^op:\/\/<vault-id>\/<item-id>\//, 'only placeholder references ship');
+    }
   });
 });

@@ -8,7 +8,7 @@ const {
   runConfigInit,
   OP_ITEMS_COMMAND,
 } = require('./config-init.cjs');
-const { tmpDir, cleanupDir, opRef } = require('./lib/test-helpers.cjs');
+const { tmpDir, cleanupDir, opRef, makeVault } = require('./lib/test-helpers.cjs');
 
 // Fake 1Password IDs (short, obviously fake) and reference builder.
 const ref = (vaultId, itemId, field) => opRef(vaultId, itemId, field);
@@ -110,18 +110,43 @@ describe('runConfigInit file behaviour', () => {
     } finally { t.cleanup(); }
   });
 
-  it('refuses to overwrite existing files without --force, then overwrites with it', () => {
+  it('refuses to overwrite when both files exist, before calling op; --force re-seeds both', () => {
     const t = tmpConfigDir();
     try {
       const jsonPath = path.join(t.dir, 'op-list.json');
       fs.writeFileSync(jsonPath, JSON.stringify(fixtureItems), 'utf8');
       fs.mkdirSync(path.dirname(t.secretsPath), { recursive: true });
-      fs.writeFileSync(t.secretsPath, '# existing\n', 'utf8');
+      fs.writeFileSync(t.secretsPath, '# existing secrets\n', 'utf8');
+      fs.writeFileSync(t.syncConfigPath, '# existing sync\n', 'utf8');
       const base = { fromJson: jsonPath, secretsPath: t.secretsPath, syncConfigPath: t.syncConfigPath, log: () => {} };
-      assert.throws(() => runConfigInit(base), /refusing to overwrite existing local config.*secrets\.env\.tpl/);
-      assert.equal(fs.readFileSync(t.secretsPath, 'utf8'), '# existing\n');
-      runConfigInit({ ...base, force: true });
+      let opCalls = 0;
+      const opRun = () => { opCalls++; return { status: 0, stdout: JSON.stringify(fixtureItems) }; };
+      assert.throws(() => runConfigInit({ ...base, opRun }), /refusing to overwrite existing local config.*secrets\.env\.tpl/);
+      assert.equal(opCalls, 0, 'a refused run must not spend its op prompt');
+      assert.equal(fs.readFileSync(t.secretsPath, 'utf8'), '# existing secrets\n');
+      assert.equal(fs.readFileSync(t.syncConfigPath, 'utf8'), '# existing sync\n');
+      runConfigInit({ ...base, force: true, opRun });
       assert.ok(fs.readFileSync(t.secretsPath, 'utf8').includes('OBSIDIAN_EMAIL='));
+      assert.ok(fs.readFileSync(t.syncConfigPath, 'utf8').includes('"Notes"'));
+    } finally { t.cleanup(); }
+  });
+
+  it('seeds only the missing file when one of the pair already exists (no --force)', () => {
+    const t = tmpConfigDir();
+    try {
+      const jsonPath = path.join(t.dir, 'op-list.json');
+      fs.writeFileSync(jsonPath, JSON.stringify(fixtureItems), 'utf8');
+      fs.mkdirSync(path.dirname(t.secretsPath), { recursive: true });
+      fs.writeFileSync(t.secretsPath, '# existing secrets\n', 'utf8');
+      const res = runConfigInit({
+        fromJson: jsonPath,
+        secretsPath: t.secretsPath,
+        syncConfigPath: t.syncConfigPath,
+        log: () => {},
+      });
+      assert.deepEqual(res.written, [t.syncConfigPath]);
+      assert.equal(fs.readFileSync(t.secretsPath, 'utf8'), '# existing secrets\n', 'the existing file is never overwritten');
+      assert.ok(fs.readFileSync(t.syncConfigPath, 'utf8').includes('"Notes"'));
     } finally { t.cleanup(); }
   });
 
@@ -145,6 +170,21 @@ describe('runConfigInit file behaviour', () => {
       assert.ok(printed.includes(ref('vaultfake001', 'acctitemfake001', 'username')), 'references are not secrets and may be printed');
       assert.ok(printed.includes('"folder": "Work"'));
     } finally { t.cleanup(); }
+  });
+});
+
+describe('shipped local config example', () => {
+  it('config/sync.config.local.example.json lists the test-helpers default vaults', () => {
+    const examplePath = path.join(__dirname, '..', 'config', 'sync.config.local.example.json');
+    const example = JSON.parse(fs.readFileSync(examplePath, 'utf8'));
+    const tmp = tmpDir('vault-tools-example-');
+    try {
+      assert.deepEqual(
+        example.vaults.map((v) => v.folder),
+        [makeVault(tmp).folder, makeVault(tmp, 'Work').folder],
+      );
+      for (const v of example.vaults) assert.equal(v.remoteVault, v.folder);
+    } finally { cleanupDir(tmp); }
   });
 });
 

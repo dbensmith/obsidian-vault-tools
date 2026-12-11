@@ -3,7 +3,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { normalizePayload, cwdFrom, extractHookFilePath, extractHookFilePaths } = require('./hook-payload.cjs');
+const { normalizePayload, cwdFrom, parseHookPayloadText, extractHookFilePaths } = require('./hook-payload.cjs');
 
 describe('hook-payload normalizePayload', () => {
   it('defaults a missing harness to claude and a missing event to post-edit', () => {
@@ -24,23 +24,25 @@ describe('hook-payload normalizePayload', () => {
   });
 });
 
-describe('hook-payload extractHookFilePath', () => {
-  it('reads the Claude tool_input shapes the linter --hook mode accepted', () => {
-    assert.equal(extractHookFilePath({ tool_input: { file_path: 'a.md' } }), 'a.md');
-    assert.equal(extractHookFilePath({ tool_input: { Path: 'b.md' } }), 'b.md');
-    assert.equal(extractHookFilePath({ tool_input: { path: 'c.md' } }), 'c.md');
-    assert.equal(extractHookFilePath({ toolInput: { TargetFile: 'd.md' } }), 'd.md');
-    assert.equal(extractHookFilePath({ file_path: 'e.md' }), 'e.md');
+describe('hook-payload parseHookPayloadText', () => {
+  it('parses a JSON object payload and yields {} for blank/malformed/non-object input', () => {
+    assert.deepEqual(parseHookPayloadText('{"cwd":"C:\\\\vault"}'), { cwd: 'C:\\vault' });
+    assert.deepEqual(parseHookPayloadText(''), {});
+    assert.deepEqual(parseHookPayloadText('   '), {});
+    assert.deepEqual(parseHookPayloadText('not json'), {});
+    assert.deepEqual(parseHookPayloadText('[1,2]'), {});
+    assert.deepEqual(parseHookPayloadText(null), {});
+    assert.deepEqual(parseHookPayloadText(undefined), {});
   });
 
-  it('returns undefined when no file path is present', () => {
-    assert.equal(extractHookFilePath({ tool_input: { command: 'echo hi' } }), undefined);
-    assert.equal(extractHookFilePath(null), undefined);
-    assert.equal(extractHookFilePath('not json'), undefined);
-  });
-
-  it('accepts a JSON string payload', () => {
-    assert.equal(extractHookFilePath(JSON.stringify({ tool_input: { file_path: 'a.md' } })), 'a.md');
+  it('reads the Claude tool_input shapes the linter --hook mode accepted (via the plural extractor)', () => {
+    assert.deepEqual(extractHookFilePaths({ tool_input: { file_path: 'a.md' } }), ['a.md']);
+    assert.deepEqual(extractHookFilePaths({ tool_input: { Path: 'b.md' } }), ['b.md']);
+    assert.deepEqual(extractHookFilePaths({ tool_input: { path: 'c.md' } }), ['c.md']);
+    assert.deepEqual(extractHookFilePaths({ toolInput: { TargetFile: 'd.md' } }), ['d.md']);
+    assert.deepEqual(extractHookFilePaths({ file_path: 'e.md' }), ['e.md']);
+    assert.deepEqual(extractHookFilePaths({ tool_input: { command: 'echo hi' } }), []);
+    assert.deepEqual(extractHookFilePaths(null), []);
   });
 });
 
@@ -78,9 +80,8 @@ describe('hook-payload extractHookFilePaths (plural, all-paths view)', () => {
     assert.deepEqual(extractHookFilePaths('not json'), []);
   });
 
-  it('does not change normalizePayload / extractHookFilePath single-view semantics', () => {
+  it('does not change normalizePayload single-view semantics', () => {
     const payload = { tool_input: { file_path: 'a.md' }, toolInput: { file_path: 'b.md' } };
     assert.deepEqual(normalizePayload(payload, 'claude', 'post-edit').filePaths, ['a.md']);
-    assert.equal(extractHookFilePath(payload), 'a.md');
   });
 });

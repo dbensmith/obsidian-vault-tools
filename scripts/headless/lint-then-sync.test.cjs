@@ -7,9 +7,9 @@ const path = require('node:path');
 const {
   tmpDir, cleanupDir, writeNote, makeVault, collectLogs, recordingRun, installThrowingLinter,
 } = require('../lib/test-helpers.cjs');
+const { collectVaultMd } = require('../lib/vault-files.cjs');
 const {
   parseArgs,
-  collectVaultNotes,
   selectChangedNotes,
   acquireLock,
   lockPathForVault,
@@ -48,7 +48,7 @@ describe('lint-then-sync argument and note selection', () => {
       writeNote(vault.path, 'NotANote.txt', 'hello\n', T0 + 60000);
       writeNote(vault.path, 'node_modules/pkg/Dep.md', '# Dep\n', T0 + 60000);
 
-      const all = collectVaultNotes(vault.path).map((p) => path.relative(vault.path, p).split(path.sep).join('/'));
+      const all = collectVaultMd(vault.path).map((p) => path.relative(vault.path, p).split(path.sep).join('/'));
       assert.deepEqual(all, ['Old.md', 'Sub/New.md']);
 
       const changed = selectChangedNotes(vault.path, T0)

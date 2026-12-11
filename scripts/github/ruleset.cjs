@@ -60,10 +60,6 @@ const cliLib = require('../lib/cli.cjs');
 
 const RULESET_PATH = path.join(REPO_ROOT, '.github', 'rulesets', 'main.json');
 
-// Mend Renovate GitHub App integration (app) ID — see header comment.
-const RENOVATE_APP_ID = 2740;
-// RepositoryRole actor_id for the repository admin role is 5 (see header).
-
 const USAGE = [
   'Usage: node scripts/github/ruleset.cjs apply|check [--repo owner/name]',
   '',
@@ -195,19 +191,21 @@ function projectOntoDesired(desired, actual) {
     if (!isPlainObject(actual)) return actual;
     const out = {};
     for (const key of Object.keys(desired)) {
-      let value = actual[key];
-      if (value === undefined) {
-        // Documented server-side defaults / omissions that must not read
-        // as drift: bypass_mode defaults to "always", and an empty
-        // ref_name pattern list may be omitted entirely.
-        if (key === 'bypass_mode') value = 'always';
-        else if (Array.isArray(desired[key]) && desired[key].length === 0) value = [];
-      }
-      out[key] = projectOntoDesired(desired[key], value);
+      out[key] = projectOntoDesired(desired[key], actualOrDefault(key, desired[key], actual[key]));
     }
     return out;
   }
   return actual;
+}
+
+// The server may omit fields whose default we already expect: bypass_mode
+// defaults to "always", and an empty ref_name pattern list may be omitted
+// entirely. Shared by the projection and the diff walk so they cannot drift.
+function actualOrDefault(key, desiredValue, actualValue) {
+  if (actualValue !== undefined) return actualValue;
+  if (key === 'bypass_mode') return 'always';
+  if (Array.isArray(desiredValue) && desiredValue.length === 0) return [];
+  return actualValue;
 }
 
 function collectDiffs(desired, actual, at, diffs) {
@@ -215,12 +213,7 @@ function collectDiffs(desired, actual, at, diffs) {
 
   if (isPlainObject(desired) && isPlainObject(actual)) {
     for (const key of Object.keys(desired)) {
-      let value = actual[key];
-      if (value === undefined) {
-        if (key === 'bypass_mode') value = 'always';
-        else if (Array.isArray(desired[key]) && desired[key].length === 0) value = [];
-      }
-      collectDiffs(desired[key], value, at ? `${at}.${key}` : key, diffs);
+      collectDiffs(desired[key], actualOrDefault(key, desired[key], actual[key]), at ? `${at}.${key}` : key, diffs);
     }
     return;
   }
@@ -535,23 +528,25 @@ function main(argv = process.argv.slice(2), opts = {}) {
     const effective = { ...opts, repo: parsed.repo || opts.repo };
     if (parsed.command === 'apply') {
       const res = applyRuleset(effective);
+      const label = `ruleset "${res.name}" in ${res.repo}`;
       if (res.status === 'unchanged') {
-        ctx.log(`[ok     ] ruleset "${res.name}" in ${res.repo} — already up to date`);
+        ctx.log(cliLib.formatStep(label, 'ok', 'already up to date'));
       } else if (res.status === 'created') {
-        ctx.log(`[changed] ruleset "${res.name}" in ${res.repo} — created`);
+        ctx.log(cliLib.formatStep(label, 'changed', 'created'));
       } else {
-        ctx.log(`[changed] ruleset "${res.name}" in ${res.repo} — updated`);
-        for (const d of res.differences) ctx.log(`[DRIFT  ] ${d}`);
+        ctx.log(cliLib.formatStep(label, 'changed', 'updated'));
+        for (const d of res.differences) ctx.log(cliLib.formatStep(d, 'drift'));
       }
       return 0;
     }
     const res = checkRuleset(effective);
+    const label = `ruleset "${res.name}" in ${res.repo}`;
     if (res.status === 'ok') {
-      ctx.log(`[ok     ] ruleset "${res.name}" in ${res.repo} — matches .github/rulesets/main.json`);
+      ctx.log(cliLib.formatStep(label, 'ok', 'matches .github/rulesets/main.json'));
       return 0;
     }
-    ctx.log(`[DRIFT  ] ruleset "${res.name}" in ${res.repo} — ${res.status === 'missing' ? 'missing (run: mise run github:protect)' : 'differs from .github/rulesets/main.json'}`);
-    for (const d of res.differences) ctx.log(`[DRIFT  ] ${d}`);
+    ctx.log(cliLib.formatStep(label, 'drift', res.status === 'missing' ? 'missing (run: mise run github:protect)' : 'differs from .github/rulesets/main.json'));
+    for (const d of res.differences) ctx.log(cliLib.formatStep(d, 'drift'));
     return 1;
   }, { argv, usage: USAGE, log: opts.log, errorLog: opts.errorLog, errorExit: 2 });
 }
@@ -562,7 +557,6 @@ if (require.main === module) {
 
 module.exports = {
   RULESET_PATH,
-  RENOVATE_APP_ID,
   loadRuleset,
   diffRuleset,
   rulesetsEqual,

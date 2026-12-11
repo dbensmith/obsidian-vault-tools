@@ -8,6 +8,8 @@ const { spawnSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const writers = require('./writers.cjs');
+const harnessLib = require('../lib/harnesses.cjs');
+const processLib = require('../lib/process.cjs');
 const {
   FAKE_LINTER_DIR,
   FAKE_NODE,
@@ -37,7 +39,7 @@ describe('Claude writer', () => {
       const opts = fakeHomeOpts(home);
       const r1 = writers.writeClaudeHooks(opts);
       assert.equal(r1.status, 'changed', JSON.stringify(r1.reasons));
-      const file = writers.claudeSettingsPath(opts);
+      const file = harnessLib.harnessConfigFile('claude', opts);
       const text = fs.readFileSync(file, 'utf8');
       assert.ok(text.endsWith('\n'));
       const settings = JSON.parse(text);
@@ -61,7 +63,7 @@ describe('Claude writer', () => {
     const home = tmpDir('writers-home-');
     try {
       const opts = fakeHomeOpts(home);
-      const file = writers.claudeSettingsPath(opts);
+      const file = harnessLib.harnessConfigFile('claude', opts);
       const unrelated = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo keep-me', timeout: 10 }] };
       writeJson(file, {
         model: 'keep-this-too',
@@ -92,23 +94,23 @@ describe('Claude writer', () => {
     const home = tmpDir('writers-home-');
     try {
       const opts = fakeHomeOpts(home);
-      const file = writers.claudeSettingsPath(opts);
+      const file = harnessLib.harnessConfigFile('claude', opts);
       // Missing entirely.
-      let r = writers.checkClaudeHooks(opts);
+      let r = writers.writeClaudeHooks({ ...opts, check: true });
       assert.equal(r.status, 'drift');
       assert.match(r.reasons.join(';'), /missing/);
       assert.equal(fs.existsSync(file), false);
 
       writers.writeClaudeHooks(opts);
       const good = fs.readFileSync(file, 'utf8');
-      assert.equal(writers.checkClaudeHooks(opts).status, 'ok');
+      assert.equal(writers.writeClaudeHooks({ ...opts, check: true }).status, 'ok');
 
       // Stale node path.
       const stale = JSON.parse(good);
       stale.hooks.PostToolUse[0].hooks[0].command = `"C:\\stale\\node.exe" "${SCRIPT}" --harness claude --event post-edit`;
       writeJson(file, stale);
       const tampered = fs.readFileSync(file, 'utf8');
-      r = writers.checkClaudeHooks(opts);
+      r = writers.writeClaudeHooks({ ...opts, check: true });
       assert.equal(r.status, 'drift');
       assert.match(r.reasons.join(';'), /stale node path/);
       assert.equal(fs.readFileSync(file, 'utf8'), tampered);
@@ -117,7 +119,7 @@ describe('Claude writer', () => {
       const withOld = JSON.parse(good);
       withOld.hooks.Stop.push({ hooks: [{ type: 'command', command: '"node" "C:\\old\\obsidian-lint.cjs" --hook', timeout: 60 }] });
       writeJson(file, withOld);
-      r = writers.checkClaudeHooks(opts);
+      r = writers.writeClaudeHooks({ ...opts, check: true });
       assert.equal(r.status, 'drift');
       assert.match(r.reasons.join(';'), /extra old obsidian-lint\.cjs/);
     } finally { cleanupDir(home); }
@@ -142,7 +144,7 @@ describe('Antigravity (agy) writer', () => {
       const opts = fakeHomeOpts(home);
       const r1 = writers.writeAgyHooks(opts);
       assert.equal(r1.status, 'changed', JSON.stringify(r1.reasons));
-      const file = writers.agyHooksPath(opts);
+      const file = harnessLib.harnessConfigFile('agy', opts);
       const text = fs.readFileSync(file, 'utf8');
       assert.ok(text.endsWith('\n'));
       const hooks = JSON.parse(text);
@@ -160,7 +162,7 @@ describe('Antigravity (agy) writer', () => {
     const home = tmpDir('writers-home-');
     try {
       const opts = fakeHomeOpts(home);
-      const file = writers.agyHooksPath(opts);
+      const file = harnessLib.harnessConfigFile('agy', opts);
       writeJson(file, {
         'my-group': {
           enabled: true,
@@ -189,21 +191,21 @@ describe('Antigravity (agy) writer', () => {
     const home = tmpDir('writers-home-');
     try {
       const opts = fakeHomeOpts(home);
-      const file = writers.agyHooksPath(opts);
-      let r = writers.checkAgyHooks(opts);
+      const file = harnessLib.harnessConfigFile('agy', opts);
+      let r = writers.writeAgyHooks({ ...opts, check: true });
       assert.equal(r.status, 'drift');
       assert.match(r.reasons.join(';'), /missing/);
       assert.equal(fs.existsSync(file), false);
 
       writers.writeAgyHooks(opts);
       const good = fs.readFileSync(file, 'utf8');
-      assert.equal(writers.checkAgyHooks(opts).status, 'ok');
+      assert.equal(writers.writeAgyHooks({ ...opts, check: true }).status, 'ok');
 
       const withOld = JSON.parse(good);
       withOld.other = { PostToolUse: [{ matcher: 'x', hooks: [{ type: 'command', command: '"node" "obsidian-lint.cjs" --hook' }] }] };
       writeJson(file, withOld);
       const tampered = fs.readFileSync(file, 'utf8');
-      r = writers.checkAgyHooks(opts);
+      r = writers.writeAgyHooks({ ...opts, check: true });
       assert.equal(r.status, 'drift', JSON.stringify(r.reasons));
       assert.match(r.reasons.join(';'), /extra old obsidian-lint\.cjs/);
       assert.equal(fs.readFileSync(file, 'utf8'), tampered);
@@ -218,7 +220,7 @@ describe('OpenCode writer', () => {
       const opts = fakeHomeOpts(home);
       const r1 = writers.writeOpenCodePlugin(opts);
       assert.equal(r1.status, 'changed', JSON.stringify(r1.reasons));
-      const file = writers.opencodePluginPath(opts);
+      const file = harnessLib.harnessConfigFile('opencode', opts);
       const content = fs.readFileSync(file, 'utf8');
       assert.match(content, /Generated by obsidian-vault-tools/);
       assert.match(content, /export default \{/);
@@ -239,15 +241,15 @@ describe('OpenCode writer', () => {
     const home = tmpDir('writers-home-');
     try {
       const opts = fakeHomeOpts(home);
-      const file = writers.opencodePluginPath(opts);
-      let r = writers.checkOpenCodePlugin(opts);
+      const file = harnessLib.harnessConfigFile('opencode', opts);
+      let r = writers.writeOpenCodePlugin({ ...opts, check: true });
       assert.equal(r.status, 'drift');
       assert.match(r.reasons.join(';'), /missing/);
       writers.writeOpenCodePlugin(opts);
-      assert.equal(writers.checkOpenCodePlugin(opts).status, 'ok');
+      assert.equal(writers.writeOpenCodePlugin({ ...opts, check: true }).status, 'ok');
       const tampered = fs.readFileSync(file, 'utf8').replace(FAKE_NODE.replace(/\\/g, '\\\\'), 'C:\\\\stale\\\\node.exe');
       fs.writeFileSync(file, tampered, 'utf8');
-      r = writers.checkOpenCodePlugin(opts);
+      r = writers.writeOpenCodePlugin({ ...opts, check: true });
       assert.equal(r.status, 'drift', JSON.stringify(r.reasons));
       assert.match(r.reasons.join(';'), /stale node path/);
       assert.equal(fs.readFileSync(file, 'utf8'), tampered);
@@ -259,7 +261,7 @@ describe('OpenCode writer', () => {
     try {
       const opts = fakeHomeOpts(home);
       writers.writeOpenCodePlugin(opts);
-      const content = fs.readFileSync(writers.opencodePluginPath(opts), 'utf8');
+      const content = fs.readFileSync(harnessLib.harnessConfigFile('opencode', opts), 'utf8');
       const mjs = path.join(home, 'plugin-copy.mjs');
       fs.writeFileSync(mjs, content, 'utf8');
       const r = spawnSync(process.execPath, ['--check', mjs], { encoding: 'utf8' });
@@ -268,7 +270,7 @@ describe('OpenCode writer', () => {
   });
 });
 
-describe('resolveNodePath', () => {
+describe('processLib.resolveNode (used by the writers)', () => {
   function fakeMiseTree(major) {
     const dataDir = tmpDir('writers-mise-');
     const stableDir = path.join(dataDir, 'installs', 'node', String(major));
@@ -283,7 +285,7 @@ describe('resolveNodePath', () => {
   it('prefers the stable major-version install path under MISE_DATA_DIR', () => {
     const { dataDir, bin } = fakeMiseTree(26);
     try {
-      const got = writers.resolveNodePath({
+      const got = processLib.resolveNode({
         env: { MISE_DATA_DIR: dataDir },
         miseWhereNode: path.join(dataDir, 'i', 'node-fakehash'),
         miseWhichNode: '/somewhere/else/node',
@@ -296,7 +298,7 @@ describe('resolveNodePath', () => {
   it('infers the data dir from mise where (installs/node/<version>)', () => {
     const { dataDir, bin } = fakeMiseTree(26);
     try {
-      const got = writers.resolveNodePath({
+      const got = processLib.resolveNode({
         env: {},
         homedir: path.join(dataDir, 'fake-home'),
         platform: process.platform,
@@ -312,10 +314,10 @@ describe('resolveNodePath', () => {
     try {
       const empty = { env: { MISE_DATA_DIR: dataDir }, miseWhereNode: '', nodeVersion: '26.0.0' };
       assert.equal(
-        writers.resolveNodePath({ ...empty, miseWhichNode: '/mise/current/node' }),
+        processLib.resolveNode({ ...empty, miseWhichNode: '/mise/current/node' }),
         '/mise/current/node');
       assert.equal(
-        writers.resolveNodePath({ ...empty, miseWhichNode: '', execPath: '/running/node' }),
+        processLib.resolveNode({ ...empty, miseWhichNode: '', execPath: '/running/node' }),
         '/running/node');
     } finally { cleanupDir(dataDir); }
   });
@@ -331,9 +333,9 @@ describe('installAgentHooks orchestration', () => {
         existsSync: (p) => fs.existsSync(p),
       }));
       assert.deepEqual(results.map((r) => [r.harness, r.status]), [
-        ['claude', 'skipped'], ['agy', 'skipped'], ['opencode', 'skipped'],
+        ['claude', 'skip'], ['agy', 'skip'], ['opencode', 'skip'],
       ]);
-      assert.equal(fs.existsSync(writers.claudeSettingsPath({ homedir: home })), false);
+      assert.equal(fs.existsSync(harnessLib.harnessConfigFile('claude', { homedir: home })), false);
     } finally { cleanupDir(home); }
   });
 
@@ -345,23 +347,23 @@ describe('installAgentHooks orchestration', () => {
       }));
       const byHarness = Object.fromEntries(results.map((r) => [r.harness, r.status]));
       assert.equal(byHarness.claude, 'changed');
-      assert.equal(byHarness.agy, 'skipped');
-      assert.equal(byHarness.opencode, 'skipped');
-      assert.equal(fs.existsSync(writers.claudeSettingsPath({ homedir: home })), true);
+      assert.equal(byHarness.agy, 'skip');
+      assert.equal(byHarness.opencode, 'skip');
+      assert.equal(fs.existsSync(harnessLib.harnessConfigFile('claude', { homedir: home })), true);
     } finally { cleanupDir(home); }
   });
 
   it('--harness bogus selects nothing instead of every detected harness', () => {
     const home = tmpDir('writers-home-');
     try {
-      assert.deepEqual(writers.parseHarnessList('bogus'), []);
+      assert.deepEqual(harnessLib.parseHarnessList('bogus'), []);
       const results = writers.installAgentHooks(fakeHomeOpts(home, {
         env: { PATH: '' }, harnesses: 'bogus',
       }));
       assert.deepEqual(results.map((r) => [r.harness, r.status]), [
-        ['claude', 'skipped'], ['agy', 'skipped'], ['opencode', 'skipped'],
+        ['claude', 'skip'], ['agy', 'skip'], ['opencode', 'skip'],
       ]);
-      assert.equal(fs.existsSync(writers.claudeSettingsPath({ homedir: home })), false);
+      assert.equal(fs.existsSync(harnessLib.harnessConfigFile('claude', { homedir: home })), false);
     } finally { cleanupDir(home); }
   });
 
@@ -374,8 +376,8 @@ describe('installAgentHooks orchestration', () => {
       }));
       const byHarness = Object.fromEntries(results.map((r) => [r.harness, r.status]));
       assert.equal(byHarness.agy, 'changed');
-      assert.equal(byHarness.claude, 'skipped');
-      assert.equal(byHarness.opencode, 'skipped');
+      assert.equal(byHarness.claude, 'skip');
+      assert.equal(byHarness.opencode, 'skip');
     } finally { cleanupDir(home); }
   });
 

@@ -23,13 +23,12 @@
 //
 // Shared pieces live in scripts/lib/: harness table + list parsing
 // (harnesses.cjs), JSON/text IO + atomic writes (fs.cjs), node/PATH
-// resolution (process.cjs), error text (cli.cjs). The exported names below
-// are the contract setup-machine.cjs and headless/systemd.cjs build on;
-// resolveNodePath/parseHarnessList are thin re-exports of the lib functions.
+// resolution (process.cjs), error text (cli.cjs). Callers use those lib
+// entry points directly; this module exports only the writers and the
+// orchestration setup-machine.cjs builds on.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
 
 const configLib = require('../lib/config.cjs');
 const sharedFs = require('../lib/fs.cjs');
@@ -86,25 +85,6 @@ function samePath(a, b) {
   return a === b || String(a).replace(/\\/g, '/') === String(b).replace(/\\/g, '/');
 }
 
-function claudeSettingsPath(opts = {}) {
-  return harnessLib.harnessConfigFile('claude', opts);
-}
-
-function agyHooksPath(opts = {}) {
-  return harnessLib.harnessConfigFile('agy', opts);
-}
-
-function opencodePluginPath(opts = {}) {
-  return harnessLib.harnessConfigFile('opencode', opts);
-}
-
-// Node resolution is lib/process.cjs resolveNode (one `mise where` spawn,
-// cached, mise found off-PATH). This name stays as the writers export
-// existing callers (setup-machine, systemd) use during the transition.
-function resolveNodePath(opts = {}) {
-  return processLib.resolveNode(opts);
-}
-
 function buildHookCommand(nodePath, scriptPath, harness, event, opts = {}) {
   const platform = opts.platform || process.platform;
   const fix = (p) => {
@@ -115,7 +95,7 @@ function buildHookCommand(nodePath, scriptPath, harness, event, opts = {}) {
 }
 
 function hookSetup(opts = {}) {
-  const nodePath = opts.nodePath || resolveNodePath(opts);
+  const nodePath = opts.nodePath || processLib.resolveNode(opts);
   const scriptPath = opts.scriptPath || AGENT_HOOK_SCRIPT;
   return {
     nodePath: nodePath || null,
@@ -367,13 +347,16 @@ function diagnoseClaude(settings, setup, opts) {
   ];
 }
 
+// The one node-missing failure result shared by all three writers.
+function nodeMissingResult(harness, file) {
+  return { harness, status: 'fail', file, reasons: ['could not resolve an absolute node path (mise which node failed)'], changed: false };
+}
+
 function writeClaudeHooks(opts = {}) {
   const check = Boolean(opts.check);
   const setup = hookSetup(opts);
-  const file = claudeSettingsPath(opts);
-  if (!setup.nodePath) {
-    return { harness: 'claude', status: 'fail', file, reasons: ['could not resolve an absolute node path (mise which node failed)'], changed: false };
-  }
+  const file = harnessLib.harnessConfigFile('claude', opts);
+  if (!setup.nodePath) return nodeMissingResult('claude', file);
   const oldInfo = sharedFs.tryReadJson(file);
   if (oldInfo.exists && isPlainObject(oldInfo.parsed) && oldInfo.parsed.hooks !== undefined &&
       !isPlainObject(oldInfo.parsed.hooks)) {
@@ -386,10 +369,6 @@ function writeClaudeHooks(opts = {}) {
     diagnose: (old) => diagnoseClaude(old, setup, opts),
   });
   return { ...result, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
-}
-
-function checkClaudeHooks(opts = {}) {
-  return writeClaudeHooks({ ...opts, check: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -484,10 +463,8 @@ function diagnoseAgy(hooksFile, setup, opts) {
 function writeAgyHooks(opts = {}) {
   const check = Boolean(opts.check);
   const setup = hookSetup(opts);
-  const file = agyHooksPath(opts);
-  if (!setup.nodePath) {
-    return { harness: 'agy', status: 'fail', file, reasons: ['could not resolve an absolute node path (mise which node failed)'], changed: false };
-  }
+  const file = harnessLib.harnessConfigFile('agy', opts);
+  if (!setup.nodePath) return nodeMissingResult('agy', file);
   const oldInfo = sharedFs.tryReadJson(file);
   const next = oldInfo.exists && isPlainObject(oldInfo.parsed) ? cloneJson(oldInfo.parsed) : {};
   applyAgyHooks(next, setup.commands.agyPost, setup.commands.agyStop);
@@ -496,10 +473,6 @@ function writeAgyHooks(opts = {}) {
     diagnose: (old) => diagnoseAgy(old, setup, opts),
   });
   return { ...result, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
-}
-
-function checkAgyHooks(opts = {}) {
-  return writeAgyHooks({ ...opts, check: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -554,10 +527,8 @@ function diagnoseOpenCodePlugin(existing, setup, opts, file) {
 function writeOpenCodePlugin(opts = {}) {
   const check = Boolean(opts.check);
   const setup = hookSetup(opts);
-  const file = opencodePluginPath(opts);
-  if (!setup.nodePath) {
-    return { harness: 'opencode', status: 'fail', file, reasons: ['could not resolve an absolute node path (mise which node failed)'], changed: false };
-  }
+  const file = harnessLib.harnessConfigFile('opencode', opts);
+  if (!setup.nodePath) return nodeMissingResult('opencode', file);
   const desired = buildOpenCodePlugin({ nodePath: setup.nodePath, scriptPath: setup.scriptPath });
   const existing = sharedFs.readText(file);
   const result = finishTextWriter({
@@ -570,10 +541,6 @@ function writeOpenCodePlugin(opts = {}) {
     diffReason: 'OpenCode plugin differs from the generated plugin',
   });
   return { ...result, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
-}
-
-function checkOpenCodePlugin(opts = {}) {
-  return writeOpenCodePlugin({ ...opts, check: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -608,8 +575,6 @@ function harnessPresent(harness, opts = {}) {
   return false;
 }
 
-const parseHarnessList = harnessLib.parseHarnessList;
-
 // ---------------------------------------------------------------------------
 // Scratch-note verification (check mode): run each installed hook once
 // against a note in a temporary vault that is created and deleted here.
@@ -617,12 +582,23 @@ const parseHarnessList = harnessLib.parseHarnessList;
 // vault only, so nothing touches a real vault. This is the single home of
 // scratch verification for every caller (setup-machine delegates here).
 // ---------------------------------------------------------------------------
-function findGitBashExe() {
+function findGitBashExe(opts = {}) {
+  // PATH lookup first (lib/process.which, mise fallback disabled so this
+  // never spawns), then the fixed Git for Windows install locations.
+  const viaPath = processLib.which('bash', {
+    env: opts.env,
+    platform: opts.platform,
+    homedir: configLib.homeDirOf(opts),
+    existsSync: typeof opts.existsSync === 'function' ? opts.existsSync : undefined,
+    misePath: null,
+  });
+  if (viaPath) return viaPath;
   const candidates = [
     'C:\\Program Files\\Git\\bin\\bash.exe',
     'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
   ];
-  for (const c of candidates) { if (fs.existsSync(c)) return c; }
+  const existsSync = existsSyncOf(opts);
+  for (const c of candidates) { if (existsSync(c)) return c; }
   return null;
 }
 
@@ -630,17 +606,16 @@ function runCommandInShell(command, stdinText, harness, env, opts = {}) {
   const platform = opts.platform || process.platform;
   if (platform === 'win32') {
     if (harness === 'claude') {
-      const gitBash = findGitBashExe();
+      const gitBash = findGitBashExe(opts);
       if (gitBash) {
         return processLib.runSync(gitBash, ['-c', command], {
           input: stdinText, timeout: 60000, env,
         });
       }
     }
-    // shell:true with no args array is the one case lib/process.runSync
-    // does not model (it always passes an args array); spawn directly.
-    return spawnSync(command, {
-      input: stdinText, encoding: 'utf8', timeout: 60000, windowsHide: true, shell: true, env,
+    // lib/process.runSync already models shell:true (empty args array).
+    return processLib.runSync(command, [], {
+      input: stdinText, timeout: 60000, shell: true, env,
     });
   }
   return processLib.runSync('sh', ['-c', command], {
@@ -653,7 +628,7 @@ function scratchPluginSourceDir(opts = {}) {
   try {
     const cfg = configLib.loadConfig({ homedir: configLib.homeDirOf(opts) });
     for (const v of (cfg && cfg.vaults) || []) {
-      const dir = path.join(v.path, '.obsidian', 'plugins', 'obsidian-linter');
+      const dir = path.join(v.path, '.obsidian', 'plugins', configLib.LINTER_PLUGIN_ID);
       if (fs.existsSync(path.join(dir, 'main.js'))) return dir;
     }
   } catch { /* fall through to the repo fixture */ }
@@ -663,7 +638,7 @@ function scratchPluginSourceDir(opts = {}) {
 function seedScratchPlugin(tmpVault, opts) {
   const src = scratchPluginSourceDir(opts);
   if (!src || !fs.existsSync(path.join(src, 'main.js'))) return false;
-  const dest = path.join(tmpVault, '.obsidian', 'plugins', 'obsidian-linter');
+  const dest = path.join(tmpVault, '.obsidian', 'plugins', configLib.LINTER_PLUGIN_ID);
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     if (entry.isFile()) fs.copyFileSync(path.join(src, entry.name), path.join(dest, entry.name));
@@ -674,7 +649,7 @@ function seedScratchPlugin(tmpVault, opts) {
 function scratchAttemptsFor(harness, opts) {
   const attempts = [];
   if (harness === 'claude') {
-    const info = sharedFs.tryReadJson(claudeSettingsPath(opts));
+    const info = sharedFs.tryReadJson(harnessLib.harnessConfigFile('claude', opts));
     if (!isPlainObject(info.parsed)) return attempts;
     const wanted = [
       { event: 'post-edit', configEvent: 'PostToolUse' },
@@ -693,7 +668,7 @@ function scratchAttemptsFor(harness, opts) {
       }
     }
   } else if (harness === 'agy') {
-    const info = sharedFs.tryReadJson(agyHooksPath(opts));
+    const info = sharedFs.tryReadJson(harnessLib.harnessConfigFile('agy', opts));
     if (!isPlainObject(info.parsed)) return attempts;
     const entries = collectAgyEntries(info.parsed).filter((e) => e.group === AGY_GROUP_KEY && isAgentHookCommand(e.command));
     const post = entries.find((e) => e.event === 'PostToolUse');
@@ -713,14 +688,14 @@ function scratchAttemptsFor(harness, opts) {
       });
     }
   } else if (harness === 'opencode') {
-    const file = opencodePluginPath(opts);
+    const file = harnessLib.harnessConfigFile('opencode', opts);
     const text = sharedFs.readText(file);
     if (text === null) return attempts;
     const baked = parseBakedPaths(text);
     if (!baked.nodePath || !baked.scriptPath) return attempts;
     for (const event of ['post-edit', 'stop']) {
       attempts.push({
-        event, nodePath: baked.nodePath, scriptPath: baked.scriptPath,
+        event, nodePath: baked.nodePath, scriptPath: baked.scriptPath, pluginFile: file,
         buildPayload: (notePath, tmpVault) => (event === 'stop'
           ? { filePaths: [], cwd: tmpVault }
           : { filePaths: [notePath], cwd: tmpVault }),
@@ -728,6 +703,45 @@ function scratchAttemptsFor(harness, opts) {
     }
   }
   return attempts;
+}
+
+// OpenCode scratch runs exercise the GENERATED plugin file itself (load
+// it and call its handler, as writers.test.cjs does for the behaviour
+// tests) rather than invoking agent-hook.cjs directly — a syntactically
+// broken generated plugin must fail scratch verification. The loader is
+// written into the scratch vault (deleted with it) and drives the
+// plugin's V1 server() hooks: tool.execute.after for post-edit, the
+// session.idle event for stop. The plugin then spawns the baked
+// agent-hook command exactly as OpenCode would.
+function runOpenCodePluginScratch(attempt, stdinText, env, tmpVault) {
+  const loaderPath = path.join(tmpVault, 'opencode-scratch-loader.mjs');
+  const loader = [
+    "import { pathToFileURL } from 'node:url';",
+    'const pluginFile = process.argv[2];',
+    'const eventName = process.argv[3];',
+    "let data = '';",
+    "process.stdin.on('data', (c) => { data += c; });",
+    "await new Promise((resolve) => process.stdin.on('end', resolve));",
+    "const payload = JSON.parse(data || '{}');",
+    'const mod = await import(pathToFileURL(pluginFile).href);',
+    'const plugin = mod.default || mod;',
+    "const cwd = payload.cwd || '';",
+    "const sessionID = 'obsidian-vault-tools-scratch';",
+    "if (typeof plugin.server !== 'function') throw new Error('generated OpenCode plugin has no server()');",
+    'const hooks = await plugin.server({ directory: cwd });',
+    "if (eventName === 'stop') {",
+    "  await hooks.event({ event: { type: 'session.idle', properties: { sessionID } } });",
+    '} else {',
+    '  for (const fp of payload.filePaths || []) {',
+    "    await hooks['tool.execute.after']({ tool: 'write', args: { path: fp }, cwd, sessionID }, {});",
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+  fs.writeFileSync(loaderPath, loader, 'utf8');
+  return processLib.runSync(attempt.nodePath, [loaderPath, attempt.pluginFile, attempt.event], {
+    input: stdinText, timeout: 60000, env,
+  });
 }
 
 function verifyInstalledHookOnScratch(harness, opts = {}) {
@@ -741,7 +755,7 @@ function verifyInstalledHookOnScratch(harness, opts = {}) {
       }
       return false;
     }
-    try { return Boolean(existsSync(a.nodePath) && existsSync(a.scriptPath)); } catch { return true; }
+    try { return Boolean(existsSync(a.nodePath) && existsSync(a.scriptPath) && (!a.pluginFile || existsSync(a.pluginFile))); } catch { return true; }
   });
   if (usable.length === 0) return { harness, ran: false, ok: false, reasons: [] };
 
@@ -767,6 +781,7 @@ function verifyInstalledHookOnScratch(harness, opts = {}) {
         r = injected({
           harness, event: attempt.event, command: attempt.command || null,
           nodePath: attempt.nodePath || null, scriptPath: attempt.scriptPath || null,
+          pluginFile: attempt.pluginFile || null,
           args: attempt.command ? ['--harness', harness, '--event', attempt.event]
             : [attempt.scriptPath, '--harness', 'opencode', '--event', attempt.event],
           payload, stdinText, env, tmpVault, notePath,
@@ -774,9 +789,7 @@ function verifyInstalledHookOnScratch(harness, opts = {}) {
       } else if (attempt.command) {
         r = runCommandInShell(attempt.command, stdinText, harness, env, opts);
       } else {
-        r = processLib.runSync(attempt.nodePath, [attempt.scriptPath, '--harness', 'opencode', '--event', attempt.event], {
-          input: stdinText, timeout: 60000, env,
-        });
+        r = runOpenCodePluginScratch(attempt, stdinText, env, tmpVault);
       }
       if (!r || r.error) {
         reasons.push(`${attempt.event} scratch run failed: ${r && r.error ? cliLib.errorText(r.error) : 'no result'}`);
@@ -811,7 +824,7 @@ function installAgentHooks(opts = {}) {
   // lib parseHarnessList: null/undefined -> null (detect presence); any
   // other input with nothing valid left -> [] (select nothing). A bogus
   // --harness therefore skips every harness instead of installing all.
-  const forced = opts.harnesses !== undefined ? parseHarnessList(opts.harnesses) : null;
+  const forced = opts.harnesses !== undefined ? harnessLib.parseHarnessList(opts.harnesses) : null;
   const results = [];
   let cachedNodePath = opts.nodePath;
   let nodeResolved = opts.nodePath !== undefined;
@@ -819,11 +832,11 @@ function installAgentHooks(opts = {}) {
   for (const harness of harnessLib.HARNESS_NAMES) {
     let result;
     if (forced !== null && !forced.includes(harness)) {
-      result = { harness, status: 'skipped', file: null, reasons: ['not selected by --harness'], changed: false };
+      result = { harness, status: 'skip', file: null, reasons: ['not selected by --harness'], changed: false };
     } else if (forced === null && !harnessPresent(harness, opts)) {
-      result = { harness, status: 'skipped', file: null, reasons: ['not installed'], changed: false };
+      result = { harness, status: 'skip', file: null, reasons: ['not installed'], changed: false };
     } else {
-      if (!nodeResolved) { cachedNodePath = resolveNodePath(opts); nodeResolved = true; }
+      if (!nodeResolved) { cachedNodePath = processLib.resolveNode(opts); nodeResolved = true; }
       try {
         result = WRITERS[harness]({ ...opts, nodePath: cachedNodePath, check });
       } catch (err) {
@@ -856,19 +869,11 @@ function installAgentHooks(opts = {}) {
 }
 
 module.exports = {
-  claudeSettingsPath,
-  agyHooksPath,
-  opencodePluginPath,
-  resolveNodePath,
   buildHookCommand,
   writeClaudeHooks,
   writeAgyHooks,
   writeOpenCodePlugin,
-  checkClaudeHooks,
-  checkAgyHooks,
-  checkOpenCodePlugin,
   buildOpenCodePlugin,
   parseBakedPaths,
-  parseHarnessList,
   installAgentHooks,
 };

@@ -1,7 +1,9 @@
 'use strict';
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const { fakeRunBatch: makeFakeRunBatch } = require('../lib/test-helpers.cjs');
+const configLib = require('../lib/config.cjs');
 const common = require('./common.cjs');
 
 describe('common.cjs obLogin secret redaction', () => {
@@ -155,5 +157,13 @@ describe('common.cjs obLogin secret redaction', () => {
     assert.equal(res.ok, false);
     assert.match(res.detail, /OBSIDIAN_EMAIL/);
     assert.ok(!res.detail.includes('op://'));
+  });
+});
+
+describe('common.cjs BASE (per-machine state dir)', () => {
+  it('is machineBaseDir(state) joined with the one WATCHDOG_STATE_DIR constant', () => {
+    assert.equal(configLib.WATCHDOG_STATE_DIR, 'obsidian-sync-watchdog');
+    assert.equal(common.BASE, path.join(configLib.machineBaseDir('state'), configLib.WATCHDOG_STATE_DIR));
+    assert.equal(path.basename(common.BASE), 'obsidian-sync-watchdog');
   });
 });

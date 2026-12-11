@@ -34,15 +34,17 @@
 // `op signin` or a service account token (OP_SERVICE_ACCOUNT_TOKEN). The
 // single-call design still applies.
 //
-// Refuses to overwrite either file unless --force. --dry-run prints what
-// would be written and writes nothing. --from-json <file> reads a saved
-// `op item list` JSON response instead of calling `op` (tests, automation).
+// Refuses to overwrite (and doesn't call `op`) when both files exist unless
+// --force; when exactly one exists, only the missing one is seeded. --dry-run
+// prints what would be written and writes nothing. --from-json <file> reads a
+// saved `op item list` JSON response instead of calling `op` (tests,
+// automation).
 //
 // New-machine flow: install mise, clone, `mise trust`,
 // `mise run config:init`, `mise run config:check`, `mise run setup`,
 // `mise run setup:check`.
 const fs = require('node:fs');
-const { SECRETS_TEMPLATE_FILE, LOCAL_CONFIG_FILE, OP_INSTALL_URL } = require('./lib/config.cjs');
+const { SECRETS_TEMPLATE_FILE, LOCAL_CONFIG_FILE } = require('./lib/config.cjs');
 const fsLib = require('./lib/fs.cjs');
 const cliLib = require('./lib/cli.cjs');
 const secretsLib = require('./lib/secrets.cjs');
@@ -100,13 +102,13 @@ function parseArgs(argv = []) {
 
 function normalizeItem(item) {
   if (!item || typeof item !== 'object') return null;
-  const vaultId = (item.vault && item.vault.id) || item.vaultId || null;
-  const vaultName = (item.vault && item.vault.name) || item.vaultName || vaultId || '';
+  const vault = item.vault && typeof item.vault === 'object' ? item.vault : {};
+  const vaultId = vault.id || null;
   return {
     id: item.id || null,
-    title: item.title || item.name || '',
+    title: item.title || '',
     vaultId,
-    vaultName,
+    vaultName: vault.name || vaultId || '',
     tags: Array.isArray(item.tags) ? item.tags.map(String) : [],
   };
 }
@@ -215,14 +217,10 @@ function fetchItemsWithOp(opts = {}) {
     throw new Error(`could not run \`op item list\`: ${cliLib.errorText(err)}`);
   }
   const out = String(r.out || '');
-  if (r.error && r.error.code === 'ENOENT') {
-    throw new Error(`\`op\` (1Password CLI) was not found on PATH — install it from ${OP_INSTALL_URL} and re-run`);
-  }
   if (r.error || r.status !== 0) {
+    const hint = secretsLib.opFailureHint(r);
+    if (hint) throw new Error(hint);
     const detail = secretsLib.sanitizeErrorText(out);
-    if (secretsLib.isOpAuthError(out)) {
-      throw new Error('`op` is not signed in (or 1Password is locked): run `op signin` first — on a headless machine use `op signin` or OP_SERVICE_ACCOUNT_TOKEN');
-    }
     throw new Error(`\`op item list --tags ${TAG_PREFIX} --format json\` failed (exit ${r.status})${detail ? `: ${detail}` : ''}`);
   }
   try {
@@ -243,30 +241,42 @@ function runConfigInit(opts = {}) {
   const force = Boolean(opts.force);
   const dryRun = Boolean(opts.dryRun);
 
+  // Decide what is missing BEFORE calling `op`: a refused run must not
+  // spend its one 1Password prompt. One existing file of the pair is not a
+  // refusal: only the missing one is seeded (no --force needed).
+  const existing = [];
+  if (!force) {
+    if (exists(secretsPath)) existing.push(secretsPath);
+    if (exists(syncConfigPath)) existing.push(syncConfigPath);
+  }
+  if (existing.length === 2) {
+    throw new Error(`refusing to overwrite existing local config: ${existing.join(', ')} — re-run with --force to re-seed`);
+  }
+  const writeSecrets = force || !existing.includes(secretsPath);
+  const writeSyncConfig = force || !existing.includes(syncConfigPath);
+
   const items = opts.fromJson
     ? readItemsFromJsonFile(opts.fromJson)
     : fetchItemsWithOp(opts);
   const { secretsText, syncConfigText } = buildConfigFromItems(items);
 
   if (dryRun) {
-    log(`# would write ${secretsPath}:\n${secretsText}`);
-    log(`# would write ${syncConfigPath}:\n${syncConfigText}`);
+    if (writeSecrets) log(`# would write ${secretsPath}:\n${secretsText}`);
+    if (writeSyncConfig) log(`# would write ${syncConfigPath}:\n${syncConfigText}`);
     return { written: [], dryRun: true, secretsText, syncConfigText, secretsPath, syncConfigPath };
   }
 
-  const existing = [];
-  if (!force) {
-    if (exists(secretsPath)) existing.push(secretsPath);
-    if (exists(syncConfigPath)) existing.push(syncConfigPath);
+  const written = [];
+  if (writeSecrets) {
+    fsLib.writeAtomic(secretsPath, secretsText);
+    written.push(secretsPath);
   }
-  if (existing.length) {
-    throw new Error(`refusing to overwrite existing local config: ${existing.join(', ')} — re-run with --force to re-seed`);
+  if (writeSyncConfig) {
+    fsLib.writeAtomic(syncConfigPath, syncConfigText);
+    written.push(syncConfigPath);
   }
-  fsLib.writeAtomic(secretsPath, secretsText);
-  fsLib.writeAtomic(syncConfigPath, syncConfigText);
-  log(`wrote ${secretsPath}`);
-  log(`wrote ${syncConfigPath}`);
-  return { written: [secretsPath, syncConfigPath], dryRun: false, secretsText, syncConfigText, secretsPath, syncConfigPath };
+  for (const file of written) log(`wrote ${file}`);
+  return { written, dryRun: false, secretsText, syncConfigText, secretsPath, syncConfigPath };
 }
 
 function main(argv = process.argv.slice(2), opts = {}) {

@@ -4,8 +4,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-  isMarkdownPath, isHiddenRel, toVaultRel,
-  collectVaultFiles, collectVaultMd, collectTargetFiles, collectChangedMdInVault,
+  isMarkdownPath, isHiddenRel, toVaultRel, isOutsideVaultRel,
+  collectVaultFiles, collectVaultMd, collectTargetFiles,
+  filterFilesModifiedAfter, collectChangedMdInVault, resolveHookTargets,
 } = require('./vault-files.cjs');
 const { tmpDir, cleanupDir, writeNote } = require('./test-helpers.cjs');
 
@@ -24,6 +25,17 @@ describe('vault path predicates', () => {
     assert.equal(isHiddenRel('sub/.hidden.md'), true);
     assert.equal(isHiddenRel('node_modules/pkg/x.md'), true);
     assert.equal(isHiddenRel('sub\\Note.md'), false);
+  });
+
+  it('isOutsideVaultRel flags empty, escaping, absolute, and hidden relatives', () => {
+    assert.equal(isOutsideVaultRel('sub/Note.md'), false);
+    assert.equal(isOutsideVaultRel('Note.md'), false);
+    assert.equal(isOutsideVaultRel(''), true);
+    assert.equal(isOutsideVaultRel(null), true);
+    assert.equal(isOutsideVaultRel('../Outside.md'), true);
+    assert.equal(isOutsideVaultRel('..\\Outside.md'), true);
+    assert.equal(isOutsideVaultRel('.obsidian/Note.md'), true);
+    assert.equal(isOutsideVaultRel(path.resolve('abs.md')), true);
   });
 
   it('toVaultRel returns posix relative paths', () => {
@@ -79,6 +91,49 @@ describe('vault file collection', () => {
         collectChangedMdInVault(root, { windowMs: 60000 }).map((f) => path.basename(f)),
         ['Fresh.md'],
       );
+    } finally { cleanupDir(root); }
+  });
+
+  it('filterFilesModifiedAfter is strict by default and inclusive on request', () => {
+    const root = tmpDir('vault-files-');
+    try {
+      const t0 = 1700000000000;
+      const at = writeNote(root, 'At.md', '# At\n', t0);
+      const after = writeNote(root, 'After.md', '# After\n', t0 + 1000);
+      const before = writeNote(root, 'Before.md', '# Before\n', t0 - 1000);
+      assert.deepEqual(filterFilesModifiedAfter([before, at, after], t0), [after]);
+      assert.deepEqual(filterFilesModifiedAfter([before, at, after], t0, { inclusive: true }), [at, after]);
+      assert.deepEqual(filterFilesModifiedAfter([path.join(root, 'missing.md')], t0), []);
+    } finally { cleanupDir(root); }
+  });
+
+  it('resolveHookTargets resolves payload paths in their vault, sweeps by cwd, and returns null outside', () => {
+    const root = tmpDir('vault-files-');
+    try {
+      const vault = path.join(root, 'vault');
+      fs.mkdirSync(vault, { recursive: true });
+      const note = writeNote(vault, 'Hook.md');
+      const cfg = { vaults: [{ folder: 'Notes', remoteVault: 'Notes', path: vault }] };
+
+      const direct = resolveHookTargets({
+        payload: { tool_input: { file_path: note } }, vaultArg: null, cfg, cwd: root,
+      });
+      assert.equal(direct.vault, vault);
+      assert.deepEqual(direct.targets, [note]);
+
+      const swept = resolveHookTargets({
+        payload: { cwd: vault }, sweep: true, vaultArg: null, cfg, cwd: root,
+      });
+      assert.equal(swept.vault, vault);
+      assert.deepEqual(swept.targets.map((f) => path.basename(f)), ['Hook.md']);
+
+      assert.equal(resolveHookTargets({
+        payload: { tool_input: { file_path: path.join(root, 'elsewhere.md') } },
+        vaultArg: null, cfg, cwd: root,
+      }), null);
+      assert.equal(resolveHookTargets({
+        payload: { cwd: root }, sweep: true, vaultArg: null, cfg, cwd: root,
+      }), null);
     } finally { cleanupDir(root); }
   });
 });

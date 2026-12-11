@@ -11,6 +11,7 @@ const path = require('node:path');
 const configLib = require('./config.cjs');
 const fsLib = require('./fs.cjs');
 const processLib = require('./process.cjs');
+const { extractHookFilePaths } = require('./hook-payload.cjs');
 
 // ---------------------------------------------------------------------------------------------
 // Small path helpers
@@ -25,6 +26,14 @@ function isHiddenRel(rel) {
 
 function toVaultRel(vaultDir, absPath) {
   return configLib.toPosixPath(path.relative(path.resolve(vaultDir), path.resolve(absPath)));
+}
+
+// The vault-relative guard shared by both linters: a vault-relative path
+// is usable only when it is non-empty, stays inside the vault, and is
+// not hidden. Anything else (escaping, absolute, hidden) is outside.
+function isOutsideVaultRel(rel) {
+  const s = String(rel || '');
+  return !s || s.startsWith('..') || path.isAbsolute(s) || isHiddenRel(s);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -70,6 +79,19 @@ function collectTargetFiles(vaultDir, targets = [], { cwd = process.cwd() } = {}
   return out;
 }
 
+// The one mtime filter: keep files whose mtime is after sinceMs
+// (strictly greater, or >= when inclusive). Unreadable files drop out.
+// collectChangedMdInVault's fallback scans with inclusive at its cutoff;
+// lint-then-sync selects strictly after its recorded run timestamp.
+function filterFilesModifiedAfter(files, sinceMs, { inclusive = false } = {}) {
+  return (files || []).filter((abs) => {
+    try {
+      const mtimeMs = fs.statSync(abs).mtimeMs;
+      return inclusive ? mtimeMs >= sinceMs : mtimeMs > sinceMs;
+    } catch { return false; }
+  });
+}
+
 // Changed .md files in a vault: git porcelain when the vault is a repo,
 // otherwise files modified within the recent window (mtime scan).
 // opts: { windowMs = 120000, spawnSync }.
@@ -102,17 +124,42 @@ function collectChangedMdInVault(vaultDir, opts = {}) {
     // fall back to mtime scan
   }
   const cutoff = Date.now() - windowMs;
-  return collectVaultMd(vaultDir).filter((abs) => {
-    try { return fs.statSync(abs).mtimeMs >= cutoff; } catch { return false; }
-  });
+  return filterFilesModifiedAfter(collectVaultMd(vaultDir), cutoff, { inclusive: true });
+}
+
+// The shared --hook target resolution for both linters: given a parsed
+// hook payload (see hook-payload.cjs parseHookPayloadText), resolve the
+// one vault and its lint targets. Returns null when there is nothing to
+// lint (no vault matches, or a sweep with no changed notes) — callers
+// exit 0. opts: { payload, sweep, vaultArg, cfg, cwd }.
+function resolveHookTargets({ payload = {}, sweep = false, vaultArg, cfg, cwd = process.cwd() } = {}) {
+  const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  const filePaths = extractHookFilePaths(p).filter(isMarkdownPath);
+  if (filePaths.length && !sweep) {
+    const absList = filePaths.map((fp) => path.resolve(cwd, fp));
+    const vault = configLib.resolveVaultDir(vaultArg, cfg, { targetPath: absList[0], cwd });
+    if (!vault) return null;
+    return { vault, targets: absList };
+  }
+  // Stop sweep or a tool without direct file paths: lint changed .md
+  // files if cwd (or --vault) is inside a configured vault.
+  const cwdCandidate = p.cwd || cwd;
+  const vault = configLib.resolveVaultDir(vaultArg, cfg, { cwd: cwdCandidate });
+  if (!vault) return null;
+  const targets = collectChangedMdInVault(vault);
+  if (targets.length === 0) return null;
+  return { vault, targets };
 }
 
 module.exports = {
   isMarkdownPath,
   isHiddenRel,
   toVaultRel,
+  isOutsideVaultRel,
   collectVaultFiles,
   collectVaultMd,
   collectTargetFiles,
+  filterFilesModifiedAfter,
   collectChangedMdInVault,
+  resolveHookTargets,
 };

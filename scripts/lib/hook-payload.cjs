@@ -6,8 +6,8 @@
 //
 // Canonical signature: normalizePayload(payload, harness, event) with
 // positional harness/event strings, exactly as agent-hook.cjs has always
-// called it. A missing/empty harness defaults to 'claude' BEFORE the
-// throwing lib/harnesses normalizeHarness runs; an unknown harness name
+// called it. A missing/empty harness defaults to 'claude' via
+// lib/harnesses normalizeHarnessOrClaude; an unknown harness name
 // throws (runHook catches it and exits 0, per the hook contract).
 //
 // The generated OpenCode plugin is the deliberate exception: it is
@@ -16,7 +16,7 @@
 // scripts/hooks/opencode-plugin.tmpl.js. The behaviour tests in
 // scripts/hooks/writers.test.cjs are the drift guard between the
 // template and the opencode branch below.
-const { normalizeHarness, normalizeEventName } = require('./harnesses.cjs');
+const { normalizeHarnessOrClaude, normalizeEventName } = require('./harnesses.cjs');
 
 function asObject(v) {
   if (typeof v === 'string') {
@@ -51,11 +51,6 @@ function cwdFrom(obj) {
     }
   }
   return '';
-}
-
-function normalizeHarnessOrClaude(harness) {
-  if (harness === null || harness === undefined || String(harness).trim() === '') return 'claude';
-  return normalizeHarness(harness);
 }
 
 function normalizePayload(payload, harness, event) {
@@ -116,11 +111,16 @@ function normalizePayload(payload, harness, event) {
   return { filePaths, cwd };
 }
 
-// The linter's --hook mode needs the first file path of a (Claude-shaped)
-// payload, or undefined when there is none. This is the one canonical
-// implementation; lint.cjs's extractHookFilePath is a wrapper over it.
-function extractHookFilePath(payload) {
-  return normalizePayload(payload, 'claude', 'post-edit').filePaths[0];
+// The one stdin-JSON parse for hook entrypoints (both linters' --hook
+// mode and agent-hook.cjs): blank, malformed, or non-object input yields
+// {} so callers can read .cwd / .filePaths unconditionally. A payload
+// that parses to an object is returned as-is.
+function parseHookPayloadText(text) {
+  if (typeof text !== 'string' || !text.trim()) return {};
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
 }
 
 // All file paths of a (Claude-shaped) payload, for the linters' --hook
@@ -130,7 +130,7 @@ function extractHookFilePath(payload) {
 // toolInput — or direct filePaths alongside tool_input — needs the views
 // merged here: the claude view, the swapped-toolInput view when both keys
 // are present, then the direct filePaths. Order is first-seen; duplicates
-// collapse. normalizePayload and extractHookFilePath are unchanged.
+// collapse.
 function extractHookFilePaths(payload) {
   const p = asObject(payload);
   const out = [];
@@ -152,6 +152,6 @@ function extractHookFilePaths(payload) {
 module.exports = {
   normalizePayload,
   cwdFrom,
-  extractHookFilePath,
+  parseHookPayloadText,
   extractHookFilePaths,
 };

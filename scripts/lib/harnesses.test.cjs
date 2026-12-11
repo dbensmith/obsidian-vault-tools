@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const {
   HARNESSES, HARNESS_NAMES, HARNESS_ALIASES,
-  normalizeHarness, parseHarnessList,
+  normalizeHarness, normalizeHarnessOrClaude, parseHarnessList,
   harnessConfigDir, harnessConfigFile, normalizeEventName,
 } = require('./harnesses.cjs');
 
@@ -48,6 +48,18 @@ describe('normalizeHarness', () => {
     assert.throws(() => normalizeHarness(''), /unknown harness/);
     assert.throws(() => normalizeHarness(null), /unknown harness/);
     assert.throws(() => normalizeHarness(undefined), /unknown harness/);
+  });
+});
+
+describe('normalizeHarnessOrClaude', () => {
+  it('defaults missing/empty to claude and otherwise delegates to normalizeHarness', () => {
+    assert.equal(normalizeHarnessOrClaude(null), 'claude');
+    assert.equal(normalizeHarnessOrClaude(undefined), 'claude');
+    assert.equal(normalizeHarnessOrClaude(''), 'claude');
+    assert.equal(normalizeHarnessOrClaude('  '), 'claude');
+    assert.equal(normalizeHarnessOrClaude(' AGY '), 'agy');
+    assert.equal(normalizeHarnessOrClaude('gemini'), 'agy');
+    assert.throws(() => normalizeHarnessOrClaude('bogus'), /unknown harness: bogus/);
   });
 });
 

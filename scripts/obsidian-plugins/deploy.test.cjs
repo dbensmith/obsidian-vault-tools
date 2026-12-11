@@ -250,7 +250,7 @@ test('a download failure names the plugin and URL, seeds the rest, and reports f
   const res = await deployVaultConfig(vault, { fetch: fakeFetch });
   assert.equal(res.status, 'fail');
   assert.equal(res.errors.length, 1);
-  assert.equal(res.errors[0].plugin, 'notebook-navigator');
+  assert.equal(res.errors[0].id, 'notebook-navigator');
   assert.match(res.errors[0].message, /notebook-navigator/);
   assert.match(res.errors[0].message, /https:\/\/github\.com\/johansan\/notebook-navigator\/releases\/latest\/download\//);
   assert.equal(fs.existsSync(pluginFile(vault, 'notebook-navigator', 'manifest.json')), false);
@@ -265,7 +265,7 @@ test('a thrown fetch error is reported the same way', async (t) => {
   const vault = tmpVault(t);
   const res = await deployVaultConfig(vault, { fetch: makeFakeFetch({ throwFor: ['obsidian-linter'] }) });
   assert.equal(res.status, 'fail');
-  assert.equal(res.errors[0].plugin, 'obsidian-linter');
+  assert.equal(res.errors[0].id, 'obsidian-linter');
   assert.match(res.errors[0].message, /platers\/obsidian-linter\/releases\/latest\/download\//);
   assert.equal(fs.existsSync(pluginFile(vault, 'obsidian-linter', 'manifest.json')), false);
   assert.equal(fs.existsSync(pluginFile(vault, 'notebook-navigator', 'manifest.json')), true);
@@ -276,7 +276,7 @@ test('a downloaded manifest with the wrong id is refused and nothing is installe
   const fakeFetch = makeFakeFetch({ manifestIdFor: { 'advanced-rename-and-delete-handler': 'somebody-else' } });
   const res = await deployVaultConfig(vault, { fetch: fakeFetch });
   assert.equal(res.status, 'fail');
-  assert.equal(res.errors[0].plugin, 'advanced-rename-and-delete-handler');
+  assert.equal(res.errors[0].id, 'advanced-rename-and-delete-handler');
   assert.match(res.errors[0].message, /somebody-else/);
   assert.equal(fs.existsSync(pluginFile(vault, 'advanced-rename-and-delete-handler', 'manifest.json')), false);
   assert.equal(fs.existsSync(pluginFile(vault, 'advanced-rename-and-delete-handler', 'main.js')), false);
@@ -288,7 +288,7 @@ test('a missing required asset (main.js 404) installs nothing for that plugin', 
   const fakeFetch = makeFakeFetch({ failPlugin: 'fix-require-modules', failAssets: ['main.js'], failStatus: 404 });
   const res = await deployVaultConfig(vault, { fetch: fakeFetch });
   assert.equal(res.status, 'fail');
-  assert.equal(res.errors[0].plugin, 'fix-require-modules');
+  assert.equal(res.errors[0].id, 'fix-require-modules');
   assert.match(res.errors[0].message, /main\.js/);
   assert.equal(fs.existsSync(pluginFile(vault, 'fix-require-modules', 'manifest.json')), false);
   assert.equal(fs.existsSync(pluginFile(vault, 'fix-require-modules', 'main.js')), false);

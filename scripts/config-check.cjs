@@ -20,7 +20,7 @@
 // Running this file with --checker manually just checks the current
 // environment and prints names only.
 const fs = require('node:fs');
-const { SECRETS_TEMPLATE_FILE, LOCAL_CONFIG_FILE, OP_INSTALL_URL } = require('./lib/config.cjs');
+const { SECRETS_TEMPLATE_FILE, LOCAL_CONFIG_FILE } = require('./lib/config.cjs');
 const fsLib = require('./lib/fs.cjs');
 const cliLib = require('./lib/cli.cjs');
 const secretsLib = require('./lib/secrets.cjs');
@@ -116,15 +116,13 @@ function runConfigCheck(opts = {}) {
   if (r.error || r.status !== 0) {
     const missing = out.split(/\r?\n/).filter((l) => /: MISSING$/.test(l.trim()));
     if (missing.length === 0) {
-      if (r.error && r.error.code === 'ENOENT') {
-        errorLog(`\`op\` (1Password CLI) was not found on PATH — install it from ${OP_INSTALL_URL} and re-run`);
+      const hint = secretsLib.opFailureHint(r);
+      if (hint) {
+        errorLog(hint);
         return 1;
       }
-      const hint = secretsLib.isOpAuthError(out)
-        ? ' (`op` is not signed in, or 1Password is locked — run `op signin`, or set OP_SERVICE_ACCOUNT_TOKEN on a headless machine)'
-        : '';
       const detail = secretsLib.sanitizeErrorText(out);
-      errorLog(`failed to resolve every reference via \`op run\` (exit ${r.status})${hint}${detail ? `: ${detail}` : ''}`);
+      errorLog(`failed to resolve every reference via \`op run\` (exit ${r.status})${detail ? `: ${detail}` : ''}`);
     }
     return 1;
   }

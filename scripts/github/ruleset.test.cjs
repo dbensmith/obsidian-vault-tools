@@ -3,7 +3,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  RENOVATE_APP_ID,
   RULESET_PATH,
   applyRuleset,
   checkRuleset,
@@ -116,7 +115,6 @@ test('bundled main.json is the intended policy for the default branch', () => {
   assert.equal(desired.enforcement, 'active');
   assert.deepEqual(desired.conditions, { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } });
 
-  assert.equal(RENOVATE_APP_ID, 2740);
   assert.deepEqual(desired.bypass_actors, [
     { actor_id: 2740, actor_type: 'Integration', bypass_mode: 'always' },
     { actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' },

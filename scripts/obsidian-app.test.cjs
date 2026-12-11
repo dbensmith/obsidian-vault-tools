@@ -297,3 +297,11 @@ test('minimizeObsidianWindowsWin32 spawns the shared minimize script', () => {
   assert.match(script, /\[ObsidianMinimizer\]::MinimizeAll\(\)/);
   assert.match(script, /ShowWindowAsync\(hWnd,\s*7\)/);
 });
+
+test('isObsidianRunning fails closed when the injected spawnSync reports an error (processLib normalisation)', () => {
+  const res = obsApp.isObsidianRunning({
+    platform: 'win32',
+    spawnSync: () => ({ error: new Error('no tasklist'), stdout: '"Obsidian.exe","1"\r\n' }),
+  });
+  assert.equal(res, false);
+});

@@ -7,7 +7,10 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-function errorMessageOf(err) {
+// The one error-to-string helper (cli.cjs's errorText, moved here so every
+// lib module can import it without a cycle): message when present, else
+// String(err).
+function errorText(err) {
   return err && err.message ? String(err.message) : String(err);
 }
 
@@ -39,7 +42,7 @@ function tryReadJson(file) {
   try {
     return { exists: true, text, parsed: JSON.parse(text), parseError: null };
   } catch (err) {
-    return { exists: true, text, parsed: null, parseError: errorMessageOf(err) };
+    return { exists: true, text, parsed: null, parseError: errorText(err) };
   }
 }
 
@@ -58,12 +61,12 @@ function readJson(file, opts = {}) {
     text = fs.readFileSync(file, 'utf8');
   } catch (err) {
     if (err && err.code === 'ENOENT' && hasFallback) return opts.fallback;
-    throw new Error(`Cannot read JSON file ${label}: ${errorMessageOf(err)}`);
+    throw new Error(`Cannot read JSON file ${label}: ${errorText(err)}`);
   }
   try {
     return JSON.parse(text);
   } catch (err) {
-    throw new Error(`Cannot parse JSON in ${label}: ${errorMessageOf(err)}`);
+    throw new Error(`Cannot parse JSON in ${label}: ${errorText(err)}`);
   }
 }
 
@@ -162,6 +165,7 @@ function walkFiles(dir, opts = {}) {
 }
 
 module.exports = {
+  errorText,
   readText,
   readJson,
   tryReadJson,

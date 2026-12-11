@@ -5,9 +5,10 @@
 // lib/config.cjs home lookup), so the agent-hook fast path can import it.
 //
 // normalizeHarness THROWS on an unknown harness (brief decision): a typo'd
-// --harness must fail loudly instead of silently meaning "generic". The
-// lenient payload-routing default (missing harness -> claude) stays with
-// the agent-hook caller, which defaults before it normalizes. Forgetting
+// --harness must fail loudly instead of silently meaning "generic".
+// normalizeHarnessOrClaude is the lenient payload-routing variant: a
+// missing/empty harness defaults to 'claude', anything else delegates to
+// the throwing normalizeHarness. Forgetting
 // a configured harness is parseHarnessList's job: unknown names are
 // dropped there, and a non-empty input with nothing valid left yields []
 // (selects nothing) -- never null, which means "detect presence".
@@ -69,6 +70,13 @@ function normalizeHarness(name) {
   throw new Error(`unknown harness: ${name}`);
 }
 
+// Lenient variant for payload routing: missing/empty means 'claude';
+// anything else delegates to the throwing normalizeHarness above.
+function normalizeHarnessOrClaude(harness) {
+  if (harness === null || harness === undefined || String(harness).trim() === '') return 'claude';
+  return normalizeHarness(harness);
+}
+
 // Strict list parsing for --harness values: comma-joined string or array
 // of strings, aliases resolved, input order preserved, duplicates dropped,
 // unknown names dropped. null/undefined input -> null ("detect presence");
@@ -113,6 +121,7 @@ module.exports = {
   HARNESS_NAMES,
   HARNESS_ALIASES,
   normalizeHarness,
+  normalizeHarnessOrClaude,
   parseHarnessList,
   harnessConfigDir,
   harnessConfigFile,

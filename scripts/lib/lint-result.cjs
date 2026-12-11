@@ -112,7 +112,7 @@ function normalizeLintResult(raw, vaultPath) {
   if (typeof raw === 'string') {
     return { status: 0, out: raw, errors: [], changed: parseLintOutput(raw).changed };
   }
-  const status = raw.status ?? raw.exitCode ?? raw.code ?? (raw.error ? 2 : 0);
+  const status = raw.status ?? (raw.error ? 2 : 0);
   const out = (typeof raw.out === 'string' && raw.out !== '')
     ? raw.out
     : `${raw.stdout || ''}${raw.stderr || ''}`.trim();

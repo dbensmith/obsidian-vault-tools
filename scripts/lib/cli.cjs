@@ -6,6 +6,8 @@
 // whose counters are scoped to a reporter instance -- never module globals
 // (SETUP-13). The linters' lenient passthrough parsers are deliberately NOT
 // consolidated here (CORE-6): they accept unknown flags by design.
+const { errorText } = require('./fs.cjs');
+
 // Parse/usage failures. runMain maps these to the usage exit code (2);
 // every other error maps to its errorExit option.
 class UsageError extends Error {
@@ -125,10 +127,8 @@ function readStdin(stream = process.stdin) {
   })();
 }
 
-// The repo-wide idiom, once: message when present, else String(err).
-function errorText(err) {
-  return err && err.message ? String(err.message) : String(err);
-}
+// errorText is defined in lib/fs.cjs (imported above, re-exported below) so
+// every lib module shares the one implementation without import cycles.
 
 // Logger factory (lint-then-sync makeLogger semantics): error/warn fall
 // back to the info function when not supplied separately. { quiet: true }

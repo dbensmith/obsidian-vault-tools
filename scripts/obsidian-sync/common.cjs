@@ -9,26 +9,16 @@
 // the per-machine state dir, the `ob` account/link checks, and `obLogin`.
 const path = require('node:path');
 const configLib = require('../lib/config.cjs');
+const fsLib = require('../lib/fs.cjs');
 const secretsLib = require('../lib/secrets.cjs');
 const processLib = require('../lib/process.cjs');
 
 const REPO_ROOT = configLib.REPO_ROOT;
 
-// Per-machine state, outside every vault (never synced).
-const BASE = process.platform === 'win32'
-  ? path.join(process.env.LOCALAPPDATA || path.join(configLib.homeDirOf({}), 'AppData', 'Local'), 'obsidian-sync-watchdog')
-  : path.join(process.env.XDG_STATE_HOME || path.join(configLib.homeDirOf({}), '.local', 'state'), 'obsidian-sync-watchdog');
-
-// Config with resolved paths: each vault gets `path` (absolute) and merged `sync` settings.
-function loadConfig(opts = {}) {
-  return configLib.loadConfig(opts);
-}
-
-// Resolve machine role: 'desktop' (Obsidian app + CLI) vs 'headless' (ob supervisor/watchdog).
-// Precedence: explicit flag/opts -> OBSIDIAN_MACHINE_ROLE env -> local.json -> sync.config.json -> auto-detect.
-function resolveMachineRole(cfg = {}, opts = {}) {
-  return configLib.resolveMachineRole(cfg, opts);
-}
+// Per-machine state, outside every vault (never synced). The base dir comes
+// from lib/config's machineBaseDir('state') and the directory name from its
+// one WATCHDOG_STATE_DIR constant.
+const BASE = path.join(configLib.machineBaseDir('state'), configLib.WATCHDOG_STATE_DIR);
 
 // Run a command; never through a shell except for Windows .cmd shims (one pre-quoted line then).
 function run(cmd, args, opts = {}) {
@@ -98,7 +88,7 @@ function obLogin(cfg, deps = {}) {
     try {
       r = runCmd('ob', args, { timeout: 60000 }) || {};
     } catch (err) {
-      lastDetail = secretsLib.redactSecrets(err && err.message ? err.message : String(err), secretValues).slice(0, 300);
+      lastDetail = secretsLib.redactSecrets(fsLib.errorText(err), secretValues).slice(0, 300);
       if (attempt === 0 && mfa && isMfaError(lastDetail)) continue;
       return { ok: false, detail: lastDetail };
     }
@@ -113,8 +103,6 @@ function obLogin(cfg, deps = {}) {
 
 module.exports = {
   BASE,
-  loadConfig,
-  resolveMachineRole,
   run,
   obAccountCheck,
   obLinked,

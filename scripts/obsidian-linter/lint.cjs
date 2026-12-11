@@ -33,13 +33,12 @@ const cliLib = require('../lib/cli.cjs');
 const processLib = require('../lib/process.cjs');
 const { lineDiff, formatLintResult } = require('../lib/lint-result.cjs');
 const {
-  isMarkdownPath,
-  isHiddenRel,
   toVaultRel,
+  isOutsideVaultRel,
   collectTargetFiles,
-  collectChangedMdInVault,
+  resolveHookTargets,
 } = require('../lib/vault-files.cjs');
-const { extractHookFilePaths } = require('../lib/hook-payload.cjs');
+const { parseHookPayloadText } = require('../lib/hook-payload.cjs');
 
 // Timestamps must carry the same UTC offset Obsidian (Chromium) writes, or yaml-timestamp rewrites
 // `created`/`updated` on every run. Node's ICU cannot map some newer Windows zone IDs (e.g.
@@ -315,31 +314,17 @@ async function main() {
   const quiet = flags.quiet || hook || JSON_MODE;
 
   if (hook) {
-    let payload = null;
-    try {
-      const stdinText = await cliLib.readStdin();
-      if (stdinText.trim()) payload = JSON.parse(stdinText);
-    } catch { payload = null; }
-
-    // All .md paths in the payload (not just the first); files outside the
-    // one resolved vault are filtered by the vault-relative check below.
-    const filePaths = extractHookFilePaths(payload).filter(isMarkdownPath);
-    if (filePaths.length && !sweep) {
-      const absList = filePaths.map((fp) => path.resolve(fp));
-      const matchedVault = resolveVault(vaultArg, cfg, { targetPath: absList[0], cwd: process.cwd() });
-      if (!matchedVault) return 0;
-      VAULT = matchedVault;
-      targets = absList;
-    } else {
-      // Stop sweep or Bash/run_command tool without direct file paths:
-      // lint changed .md files if cwd (or --vault) is inside a configured vault.
-      const cwdCandidate = (payload && payload.cwd) || process.cwd();
-      const matchedVault = resolveVault(vaultArg, cfg, { cwd: cwdCandidate });
-      if (!matchedVault) return 0;
-      VAULT = matchedVault;
-      targets = collectChangedMdInVault(VAULT);
-      if (targets.length === 0) return 0;
-    }
+    // Shared --hook glue (lib/vault-files resolveHookTargets): payload
+    // file paths inside their resolved vault, else the changed-notes
+    // sweep. Null means nothing to lint (exit 0). Files outside the one
+    // resolved vault are filtered by the vault-relative check below.
+    const payload = parseHookPayloadText(await cliLib.readStdin());
+    const resolved = resolveHookTargets({
+      payload, sweep, vaultArg, cfg, cwd: process.cwd(),
+    });
+    if (!resolved) return 0;
+    VAULT = resolved.vault;
+    targets = resolved.targets;
   } else {
     VAULT = resolveVault(vaultArg, cfg, { targetPath: targets[0], cwd: process.cwd() });
     if (!VAULT) {
@@ -357,7 +342,7 @@ async function main() {
   const errors = [];
   for (const abs of collect(targets)) {
     const rel = toVaultRel(VAULT, abs);
-    if (rel.startsWith('..') || path.isAbsolute(rel) || isHiddenRel(rel)) continue;
+    if (isOutsideVaultRel(rel)) continue;
     const f = makeTFile(abs);
     if (!plugin.isMarkdownFile(f) || plugin.shouldIgnoreFile(f)) continue;
     considered++;

@@ -66,34 +66,11 @@ function isCheck(opts = {}) {
   return opts.check ?? false;
 }
 
-function parseRoleFlag(argv = process.argv.slice(2)) {
-  // First --role wins (the historical scan; lib/cli parseArgs values are
-  // last-wins, so main validates with parseArgs but reads the role here).
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--role' && argv[i + 1]) return argv[i + 1];
-    if (String(argv[i]).startsWith('--role=')) return String(argv[i]).slice('--role='.length);
-  }
-  return null;
-}
-
-function parseHarnessFlag(argv = process.argv.slice(2)) {
-  // Repeated --harness occurrences accumulate via lib/cli multis; the list
-  // parsing itself (aliases, order, dedupe, unknown dropped) is
-  // harnesses.parseHarnessList. The spec mirrors main()'s CLI so a full
-  // setup argv parses here too.
-  const parsed = cliLib.parseArgs(argv, {
-    booleans: ['--check', '--no-sync'],
-    values: ['--role'],
-    multis: ['--harness'],
-  });
-  const values = parsed.values.harness;
-  return values.length ? harnessesLib.parseHarnessList(values.join(',')) : null;
-}
-
 // 0a. Local personal config (gitignored): config/secrets.env.tpl and
 // config/sync.config.local.json. On a freshly cloned machine both are
 // missing; `setup` (not --check) seeds them first via the config:init logic
-// in scripts/config-init.cjs (exactly one `op item list` process).
+// in scripts/config-init.cjs (exactly one `op item list` process). When only
+// one of the pair exists, config-init seeds just the missing one.
 // `setup:check` reports missing files as drift and never creates them.
 function ensureLocalConfig(opts = {}) {
   const check = isCheck(opts);
@@ -200,11 +177,10 @@ function verifyAgentHooks(opts = {}) {
     check: isCheck(opts),
     harnesses,
     onResult: (res) => {
-      const status = res.status === 'skipped' ? 'skip' : res.status;
       const detail = res.reasons && res.reasons.length ? res.reasons.join('; ') : (res.file || '');
       const label = harnessesLib.HARNESSES[res.harness] ? harnessesLib.HARNESSES[res.harness].label : res.harness;
       const kind = res.harness === 'opencode' ? 'plugin' : 'hooks';
-      step(`${label} ${kind} (${res.harness})`, status, detail);
+      step(`${label} ${kind} (${res.harness})`, res.status, detail);
     },
   });
 }
@@ -222,8 +198,8 @@ function obsidianCliCommand() {
 // CLI eval invocation shape is owned by obsidian-app.evalInVault; the
 // transport stays the injected `c.run` so tests record calls on their fake
 // common object exactly as before.
-function evalDesktopSyncCode(c, v, code, cliCmd = obsidianCliCommand()) {
-  return obsidianApp.evalInVault(cliCmd, v.folder, code, {
+function evalDesktopSyncCode(c, v, code, cliPath = obsidianCliCommand()) {
+  return obsidianApp.evalInVault(cliPath, v.folder, code, {
     runCli: (cmd, args) => {
       const r = c.run(cmd, args);
       const out = (r && r.out) || '';
@@ -233,7 +209,7 @@ function evalDesktopSyncCode(c, v, code, cliCmd = obsidianCliCommand()) {
 }
 
 function openVaultInApp(c, v, opts = {}) {
-  const cliPath = opts.cliCmd || obsidianCliCommand();
+  const cliPath = opts.cliPath || obsidianCliCommand();
   return obsidianApp.openVaultMinimized(v.path, {
     ...opts,
     cliPath,
@@ -251,12 +227,12 @@ async function waitForVaultReady(c, v, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? 45000;
   const pollMs = opts.pollMs ?? 500;
   const wait = opts.sleep || sleep;
-  const cliCmd = opts.cliCmd || obsidianCliCommand();
+  const cliPath = opts.cliPath || obsidianCliCommand();
   const readyCode = 'JSON.stringify({init:!!app.metadataCache.initialized,syncInit:!app.internalPlugins.plugins.sync?.enabled||!!app.internalPlugins.plugins.sync?.instance?.initialized})';
   let lastReason = 'timed out';
 
   const found = await processLib.pollUntilAsync(() => {
-    const r = evalDesktopSyncCode(c, v, readyCode, cliCmd);
+    const r = evalDesktopSyncCode(c, v, readyCode, cliPath);
     if (r.status === 0) {
       const raw = parseEvalOutput(r.out);
       if (raw !== null) {
@@ -282,7 +258,7 @@ async function waitForVaultReady(c, v, opts = {}) {
 
 // Fail closed: returns { status: 'connected' | 'disconnected' | 'unknown', reason, vaultName? }.
 function checkDesktopSync(c, v, openVaults = obsidianApp.openVaultPaths(), opts = {}) {
-  const cliCmd = opts.cliCmd || obsidianCliCommand();
+  const cliPath = opts.cliPath || obsidianCliCommand();
   if (!openVaults.includes(path.resolve(v.path))) {
     return { status: 'unknown', reason: `vault "${v.folder}" is not open in the Obsidian desktop app` };
   }
@@ -294,7 +270,7 @@ function checkDesktopSync(c, v, openVaults = obsidianApp.openVaultPaths(), opts 
     c,
     v,
     'JSON.stringify({connected:!!app.internalPlugins.plugins.sync?.instance?.vaultId,vaultName:app.internalPlugins.plugins.sync?.instance?.vaultName||""})',
-    cliCmd
+    cliPath
   );
   if (r.status !== 0) {
     return {
@@ -304,8 +280,6 @@ function checkDesktopSync(c, v, openVaults = obsidianApp.openVaultPaths(), opts 
   }
   const raw = parseEvalOutput(r.out);
   if (raw !== null) {
-    if (raw === 'true') return { status: 'connected', reason: 'sync plugin has an active vaultId' };
-    if (raw === 'false') return { status: 'disconnected', reason: 'sync plugin has no active vaultId' };
     try {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.connected === 'boolean') {
@@ -388,9 +362,9 @@ async function disconnectDesktopSync(c, v, openVaults = obsidianApp.openVaultPat
     failClosed(`cannot verify desktop Sync state (${desktop.reason})`);
   }
 
-  const cliCmd = opts.cliCmd || obsidianCliCommand();
+  const cliPath = opts.cliPath || obsidianCliCommand();
   const disconnectCode = '(async()=>{const s=app.internalPlugins.plugins.sync?.instance;if(!s)throw new Error("sync plugin instance missing");if(typeof s.unsetup!=="function")throw new Error("sync.instance.unsetup is not a function");await s.unsetup();return String(!!s.vaultId)})()';
-  const discRes = evalDesktopSyncCode(c, v, disconnectCode, cliCmd);
+  const discRes = evalDesktopSyncCode(c, v, disconnectCode, cliPath);
   if (discRes.status !== 0 || parseEvalOutput(discRes.out) !== 'false') {
     failClosed(`desktop Sync disconnect failed (exit ${discRes.status}): ${(discRes.out || '<empty>').slice(0, 200)}`);
   }
@@ -442,35 +416,18 @@ async function deployPluginsForVault(v, opts = {}) {
 // per batch (see resolveBatch there). A vault's E2EE password lives in
 // OBSIDIAN_E2EE_<FOLDER>; printing the env var name is fine, printing its
 // value or reference is not.
-// The one secrets coercion is secretsLib.adaptSecrets: opts may carry a
-// full secrets object (`secrets`), bare getSecret/getSecretRef/resolveBatch
-// functions, or createSecrets construction opts (env/template/runBatch/
-// opRun...). Only the secrets-shaped keys are picked, so unrelated opts
-// (e.g. a `run` runner) can never leak into secret resolution. The `c`
-// (common) parameter of the E2EE helpers below is kept for signature
-// compatibility but no longer consulted for secrets.
-function secretsOf(opts = {}) {
-  return secretsLib.adaptSecrets({
-    secrets: opts.secrets,
-    getSecret: opts.getSecret,
-    getSecretRef: opts.getSecretRef,
-    resolveBatch: opts.resolveBatch,
-    env: opts.env,
-    templatePath: opts.templatePath,
-    template: opts.template,
-    templateText: opts.templateText,
-    runBatch: opts.runBatch,
-    opRun: opts.opRun,
-  });
-}
+// The one secrets coercion is secretsLib.adaptSecrets(opts): the opts bag may
+// carry a secrets object (`secrets`) and/or createSecrets construction opts
+// (env/template/runBatch/opRun...). adaptSecrets only reads those known keys,
+// so unrelated opts (e.g. a `run` runner) can never leak into resolution.
 
-function e2eeConfigured(c, v, opts = {}) {
-  const secrets = secretsOf(opts);
+function e2eeConfigured(v, opts = {}) {
+  const secrets = secretsLib.adaptSecrets(opts);
   try { return Boolean(secrets.hasSecret(secretsLib.e2eeSecretName(v.folder))); } catch { return false; }
 }
 
-function resolveE2eePassword(c, v, opts = {}) {
-  const secrets = secretsOf(opts);
+function resolveE2eePassword(v, opts = {}) {
+  const secrets = secretsLib.adaptSecrets(opts);
   const name = secretsLib.e2eeSecretName(v.folder);
   let ref = null;
   try { ref = secrets.getSecretRef(name); } catch { ref = null; }
@@ -494,8 +451,8 @@ function resolveE2eePassword(c, v, opts = {}) {
 // Throws when the batch cannot be resolved — callers fail the vault without
 // linking rather than half-linking with a guessed password of null when a
 // reference is configured (syncVault re-checks `configured` per vault).
-function resolveE2eeBatch(c, vaults, opts = {}) {
-  const secrets = secretsOf(opts);
+function resolveE2eeBatch(vaults, opts = {}) {
+  const secrets = secretsLib.adaptSecrets(opts);
   const names = [];
   for (const v of vaults || []) {
     const name = secretsLib.e2eeSecretName(v.folder);
@@ -555,7 +512,7 @@ function reportSyncConfigDrift(cfg, opts = {}) {
 // 4. Desktop role setup --------------------------------------------------------------------------
 async function desktopSync(c = require('./obsidian-sync/common.cjs'), openVaults = obsidianApp.openVaultPaths(), opts = {}) {
   const check = isCheck(opts);
-  const cfg = c.loadConfig();
+  const cfg = configLib.loadConfig(opts);
   configLib.requireVaults(cfg);
   if (check) reportSyncConfigDrift(cfg, { check: true });
   // Desktop role installs no systemd timer: the Obsidian app syncs
@@ -575,7 +532,7 @@ async function desktopSync(c = require('./obsidian-sync/common.cjs'), openVaults
   }
 
   // 4b. Verify Obsidian CLI availability & obsidian.json cli=true.
-  const cliPath = opts.cliCmd || obsidianApp.findObsidianCli();
+  const cliPath = opts.cliPath || obsidianApp.findObsidianCli();
   const obsJson = opts.obsJson !== undefined ? opts.obsJson : obsidianApp.readObsidianJson();
   if (!cliPath) {
     step('Obsidian CLI', 'fail', 'Obsidian CLI binary not found (install Obsidian >= 1.12.7)');
@@ -593,7 +550,7 @@ async function desktopSync(c = require('./obsidian-sync/common.cjs'), openVaults
       c,
       v,
       openVaults,
-      { ...opts, cliCmd: cliPath || obsidianCliCommand() },
+      { ...opts, cliPath: cliPath || obsidianCliCommand() },
       { openIfUnknown: !check && Boolean(cliPath) && Boolean(obsJson && obsJson.cli === true) },
     );
     const desktop = verified.desktop;
@@ -602,7 +559,7 @@ async function desktopSync(c = require('./obsidian-sync/common.cjs'), openVaults
       const remoteLabel = desktop.vaultName || v.remoteVault;
       step(name, 'ok', `desktop Sync connected (${remoteLabel})`);
     } else {
-      const e2eHint = e2eeConfigured(c, v, opts) ? ` using the E2E password from 1Password (env var ${secretsLib.e2eeSecretName(v.folder)})` : '';
+      const e2eHint = e2eeConfigured(v, opts) ? ` using the E2E password from 1Password (env var ${secretsLib.e2eeSecretName(v.folder)})` : '';
       const oneTimeStep = `In Obsidian, open vault "${v.folder}" → Settings → Sync → Connect to remote vault "${v.remoteVault}"${e2eHint}`;
       step(name, 'drift', `${desktop.reason}. One-time step: ${oneTimeStep}`);
     }
@@ -650,7 +607,7 @@ function ensureHeadlessSyncTimer(opts = {}) {
     step('Headless sync timer', 'fail', msg);
     return { status: 'fail', reasons: [msg] };
   }
-  if (res.status === 'skipped') {
+  if (res.status === 'skip') {
     step('Headless sync timer', 'skip', res.reason);
   } else if (res.status === 'fail') {
     step('Headless sync timer', 'fail', (res.reasons || []).join('; ') || 'failed');
@@ -706,7 +663,7 @@ async function syncVault(c, cfg, v, remoteList, openVaults = obsidianApp.openVau
 
   fs.mkdirSync(v.path, { recursive: true });
   const args = ['sync-setup', '--vault', v.remoteVault, '--path', v.path, '--device-name', cfg.deviceName];
-  const e2eeInfo = resolveE2eePassword(c, v, opts);
+  const e2eeInfo = resolveE2eePassword(v, opts);
   const e2ee = e2eeInfo.configured ? e2eeInfo.value : null;
   if (e2eeInfo.configured && !e2ee) return step(name, 'fail', `could not read the E2E password for ${e2eeInfo.name} from 1Password (locked, or reference wrong)`);
   if (e2ee) args.push('--password', e2ee);
@@ -726,7 +683,7 @@ async function syncVault(c, cfg, v, remoteList, openVaults = obsidianApp.openVau
 
 async function headlessSync(c = require('./obsidian-sync/common.cjs'), openVaults = obsidianApp.openVaultPaths(), opts = {}) {
   const check = isCheck(opts);
-  const cfg = c.loadConfig();
+  const cfg = configLib.loadConfig(opts);
   configLib.requireVaults(cfg);
   if (check) reportSyncConfigDrift(cfg, { check: true });
   console.log(`Role: headless — Obsidian root: ${cfg.rootPath} — vaults: ${cfg.vaults.map((v) => v.folder).join(', ')}`);
@@ -765,7 +722,7 @@ async function headlessSync(c = require('./obsidian-sync/common.cjs'), openVault
     const toLink = cfg.vaults.filter((v) => acct.out.includes(`"${v.remoteVault}"`) && !c.obLinked(v));
     if (toLink.length) {
       try {
-        e2eeResolved = resolveE2eeBatch(c, toLink, opts) || {};
+        e2eeResolved = resolveE2eeBatch(toLink, opts) || {};
       } catch {
         step('E2EE passwords', 'fail', 'could not resolve E2EE passwords from 1Password in one batch (locked, or `op` not signed in) — vaults with a configured E2EE password will not link');
         e2eeResolved = {};
@@ -830,8 +787,8 @@ if (require.main === module) {
       console.log(`obsidian-vault-tools: ${REPO_ROOT}${check ? ' (check only)' : ''}`);
       ensureLocalConfig({ check });
       ensureGitHooksPath({ check });
-      const cfg = c.loadConfig();
-      const role = configLib.resolveMachineRole(cfg, { role: parseRoleFlag(argv) });
+      const cfg = configLib.loadConfig();
+      const role = configLib.resolveMachineRole(cfg, { role: parsed.values.role });
       console.log(`Role: ${role}`);
       linterDeps({ check });
       verifyAgentHooks({
@@ -853,7 +810,6 @@ if (require.main === module) {
 
 module.exports = {
   reporter,
-  parseHarnessFlag,
   verifyAgentHooks,
   waitForVaultReady,
   checkDesktopSync,

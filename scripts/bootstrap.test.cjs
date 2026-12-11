@@ -7,6 +7,8 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { OP_INSTALL_URL, resolveMachineRole } = require('./lib/config.cjs');
+const { MACHINE_ROLES } = require('./test-guards.cjs');
 
 const repoRoot = path.join(__dirname, '..');
 const scripts = {
@@ -18,8 +20,6 @@ const bodies = {
   sh: scripts.sh.replace(/^#.*$/gm, ''),
   ps1: scripts.ps1.replace(/<#[\s\S]*?#>/, '').replace(/^\s*#.*$/gm, ''),
 };
-
-const OP_INSTALL_URL = 'https://developer.1password.com/docs/cli/get-started/';
 
 function assertInOrder(text, markers, label) {
   let last = -1;
@@ -37,8 +37,21 @@ describe('bootstrap.sh / bootstrap.ps1 parity', () => {
       const trust = bodies[label].indexOf('mise trust');
       assert.ok(trust !== -1);
       const before = bodies[label].slice(0, trust);
-      assert.ok(before.includes('desktop') && before.includes('headless'), 'both role values');
       assert.match(before, /exit 2/, 'usage errors exit 2 in both scripts');
+    });
+
+    it(`${label}: accepts exactly lib's machine roles`, () => {
+      const trust = bodies[label].indexOf('mise trust');
+      const before = bodies[label].slice(0, trust);
+      const roles = [...new Set(before.match(/\b(?:desktop|headless)\b/g) || [])].sort();
+      assert.deepEqual(roles, [...MACHINE_ROLES].sort());
+      // And lib accepts every role the bootstrap scripts offer.
+      for (const role of MACHINE_ROLES) {
+        assert.equal(
+          resolveMachineRole({ role: 'auto' }, { role, platform: 'linux', env: {} }),
+          role,
+        );
+      }
     });
 
     it(`${label}: runs trust, install, the op check, then setup`, () => {
@@ -64,11 +77,11 @@ describe('bootstrap.sh / bootstrap.ps1 parity', () => {
     assert.ok(scripts.ps1.includes('https://mise.run/powershell'));
   });
 
-  it('names the 1Password CLI install page identically in both scripts', () => {
-    const urls = Object.fromEntries(Object.entries(scripts)
-      .map(([label, text]) => [label, (text.match(/https:\/\/developer\.1password\.com\/docs\/cli\/get-started\//g) || [])]));
-    assert.equal(urls.sh.length, 1);
-    assert.equal(urls.ps1.length, 1);
-    assert.equal(urls.sh[0], urls.ps1[0]);
+  it('names the 1Password CLI install page identically in both scripts, from lib', () => {
+    for (const [label, text] of Object.entries(scripts)) {
+      const urls = text.match(/https:\/\/developer\.1password\.com\/docs\/cli\/get-started\//g) || [];
+      assert.equal(urls.length, 1, `${label} must name the install page once`);
+      assert.equal(urls[0], OP_INSTALL_URL, `${label} must use lib/config OP_INSTALL_URL`);
+    }
   });
 });

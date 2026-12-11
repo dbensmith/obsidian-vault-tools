@@ -34,7 +34,7 @@ const secretsLib = require('../lib/secrets.cjs');
 const cliLib = require('../lib/cli.cjs');
 const fsLib = require('../lib/fs.cjs');
 const processLib = require('../lib/process.cjs');
-const { collectVaultMd, toVaultRel } = require('../lib/vault-files.cjs');
+const { collectVaultMd, filterFilesModifiedAfter, toVaultRel } = require('../lib/vault-files.cjs');
 const { normalizeLintError, normalizeLintResult } = require('../lib/lint-result.cjs');
 
 const DEFAULT_STATE_FILENAME = 'lint-then-sync-state.json';
@@ -43,21 +43,11 @@ const DEFAULT_SYNC_TIMEOUT_MS = 1800000;
 const DEFAULT_LINT_TIMEOUT_MS = 600000;
 const DEFAULT_LINT_BATCH_SIZE = 100;
 
+// The state writer only ever writes finite millisecond numbers
+// ({ vaults: { "<folder>": <number> } }), and the injected clock returns
+// the same shape. Anything else is not a timestamp.
 function toMs(value) {
-  if (value === null || value === undefined) return null;
-  if (value instanceof Date) {
-    const t = value.getTime();
-    return Number.isFinite(t) ? t : null;
-  }
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (typeof value === 'object') {
-    return toMs(value.timestamp ?? value.lastRun ?? value.lastSuccessfulRun ?? value.time ?? value.at ?? value.value);
-  }
-  const s = String(value).trim();
-  if (!s) return null;
-  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
-  const t = Date.parse(s);
-  return Number.isFinite(t) ? t : null;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function parseArgs(argv = []) {
@@ -98,17 +88,11 @@ function redactSyncOutput(text, opts = {}) {
 // ---------------------------------------------------------------------------
 // Vault note selection (walkFiles via lib/vault-files: sorted, tolerant)
 // ---------------------------------------------------------------------------
-function collectVaultNotes(vaultDir) {
-  return collectVaultMd(vaultDir);
-}
-
 function selectChangedNotes(vaultDir, sinceMs) {
-  const all = collectVaultNotes(vaultDir);
+  const all = collectVaultMd(vaultDir);
   const since = toMs(sinceMs);
   if (since === null) return all;
-  return all.filter((abs) => {
-    try { return fs.statSync(abs).mtimeMs > since; } catch { return false; }
-  });
+  return filterFilesModifiedAfter(all, since);
 }
 
 // ---------------------------------------------------------------------------
@@ -118,11 +102,11 @@ function stateKeyForVault(vault) {
   return configLib.vaultKey(vault) || 'vault';
 }
 
+// Only the writer's own shape: { vaults: { "<folder>": <number> } }.
 function normalizeStateMap(parsed) {
   const map = {};
-  const source = parsed && typeof parsed === 'object' ? parsed : {};
-  const vaults = source.vaults && typeof source.vaults === 'object' ? source.vaults : source;
-  if (vaults && typeof vaults === 'object') {
+  const vaults = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.vaults : null;
+  if (vaults && typeof vaults === 'object' && !Array.isArray(vaults)) {
     for (const [key, value] of Object.entries(vaults)) {
       const ms = toMs(value);
       if (ms !== null) map[key] = ms;
@@ -477,7 +461,7 @@ async function runLintThenSync(opts = {}) {
   const stateFile = opts.stateFile || path.join(stateDir, DEFAULT_STATE_FILENAME);
   const stateMap = normalizeStateMap(loadState(stateFile));
   if (opts.state && typeof opts.state === 'object') {
-    Object.assign(stateMap, normalizeStateMap(opts.state.vaults ? opts.state : { vaults: opts.state }));
+    Object.assign(stateMap, normalizeStateMap(opts.state));
   }
   const ctx = {
     cfg,
@@ -548,7 +532,6 @@ if (require.main === module) {
 
 module.exports = {
   parseArgs,
-  collectVaultNotes,
   selectChangedNotes,
   loadState,
   lockPathForVault,

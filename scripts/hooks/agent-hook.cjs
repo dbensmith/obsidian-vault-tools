@@ -34,28 +34,16 @@ const configLib = require('../lib/config.cjs');
 const harnessLib = require('../lib/harnesses.cjs');
 const hookPayloadLib = require('../lib/hook-payload.cjs');
 const cliLib = require('../lib/cli.cjs');
-const { normalizePayload } = hookPayloadLib;
+const { isMarkdownPath } = require('../lib/vault-files.cjs');
+const { normalizePayload, parseHookPayloadText } = hookPayloadLib;
 const { findVaultForPath } = configLib;
 
-// Missing harness defaults to claude BEFORE the throwing lib normaliser
-// runs (lib/harnesses.cjs contract); an unknown name then throws.
-function canonicalHarness(harness) {
-  if (harness === null || harness === undefined || String(harness).trim() === '') return 'claude';
-  return harnessLib.normalizeHarness(harness);
-}
-
 function parseArgs(argv = process.argv.slice(2)) {
-  let harness = 'claude';
-  let event = 'post-edit';
-  const args = Array.isArray(argv) ? argv : [];
-  for (let i = 0; i < args.length; i++) {
-    const a = String(args[i]);
-    if (a === '--harness' && args[i + 1] !== undefined) harness = String(args[++i]);
-    else if (a.startsWith('--harness=')) harness = a.slice('--harness='.length);
-    else if (a === '--event' && args[i + 1] !== undefined) event = String(args[++i]);
-    else if (a.startsWith('--event=')) event = a.slice('--event='.length);
-  }
-  return { harness: canonicalHarness(harness), event: harnessLib.normalizeEventName(event) };
+  const parsed = cliLib.parseArgs(argv, { values: ['harness', 'event'] });
+  return {
+    harness: harnessLib.normalizeHarnessOrClaude(parsed.values.harness),
+    event: harnessLib.normalizeEventName(parsed.values.event),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -102,16 +90,11 @@ function defaultRunLint({ vaultDir, filePaths = [], sweep = false, env, harness 
   });
 }
 
-// Injection contract (hooks-10, shrunk to the shapes actually used):
-// opts.runLint is the runner function, or opts.loadLinter is an async
-// loader returning the runner function. A loader returning anything else
-// falls through to the real linter instead of silently reporting success.
-async function resolveLintRunner(opts) {
+// Injection contract: opts.runLint is the one runner option — a function
+// receiving { vaultDir, filePaths, sweep, event, harness, env, cwd }.
+// Anything else falls through to the real linter subprocess.
+function resolveLintRunner(opts) {
   if (typeof opts.runLint === 'function') return opts.runLint;
-  if (typeof opts.loadLinter === 'function') {
-    const loaded = await opts.loadLinter();
-    if (typeof loaded === 'function') return loaded;
-  }
   return (o) => defaultRunLint({ ...o, env: opts.env || (o && o.env) });
 }
 
@@ -121,20 +104,20 @@ function ensureTrailingNewline(s) {
 }
 
 // Core hook handler. Returns { exitCode, stdout, stderr, ... } and never
-// throws. Canonical call shape:
-//   runHook({ harness, event, payload | stdinText },
-//           { vaultPaths, loadLinter | runLint, env, homedir, repoRoot,
+// throws. Canonical call shape (one runner option, one payload option):
+//   runHook({ harness, event, payload },
+//           { vaultPaths, runLint, env, homedir, repoRoot,
 //             configFile, localConfigFile, cwd })
-// `loadLinter`/`runLint` can be injected by tests; neither is touched on
-// the fast path.
+// `payload` is the parsed stdin JSON object (main() parses stdin text via
+// lib/hook-payload parseHookPayloadText). `runLint` can be injected by
+// tests; it is not touched on the fast path.
 async function runHook(input = {}, opts = {}) {
-  const harness = canonicalHarness(input.harness);
+  const harness = harnessLib.normalizeHarnessOrClaude(input.harness);
   const event = harnessLib.normalizeEventName(input.event);
   const env = opts.env || process.env;
   const agyStdout = harness === 'agy' ? '{}\n' : '';
   const finish = (exitCode, stderr, extra = {}) => ({
     exitCode,
-    code: exitCode,
     stdout: extra.stdout !== undefined ? extra.stdout : agyStdout,
     stderr: harness === 'opencode' ? '' : ensureTrailingNewline(stderr || ''),
     normalized: extra.normalized || null,
@@ -142,11 +125,9 @@ async function runHook(input = {}, opts = {}) {
   });
 
   try {
-    let payload = input.payload !== undefined ? input.payload : null;
-    if (payload === null && typeof input.stdinText === 'string') {
-      try { payload = input.stdinText.trim() ? JSON.parse(input.stdinText) : {}; } catch { payload = {}; }
-    }
-    if (payload === null || payload === undefined) payload = {};
+    const payload = input.payload && typeof input.payload === 'object' && !Array.isArray(input.payload)
+      ? input.payload
+      : {};
 
     const normalized = normalizePayload(payload, harness, event);
     const baseCwd = opts.cwd || process.cwd();
@@ -171,7 +152,7 @@ async function runHook(input = {}, opts = {}) {
     } else {
       const resolved = [];
       for (const fp of normalized.filePaths) {
-        if (!String(fp).toLowerCase().endsWith('.md')) continue;
+        if (!isMarkdownPath(fp)) continue;
         resolved.push(path.resolve(cwdAbs, fp));
       }
       if (resolved.length === 0) return finish(0, '', { normalized });
@@ -228,20 +209,29 @@ async function runHook(input = {}, opts = {}) {
 }
 
 async function main(argv = process.argv.slice(2), opts = {}) {
-  const { harness, event } = parseArgs(argv);
-  let stdinText = opts.stdinText;
-  if (typeof stdinText !== 'string') {
-    try {
-      stdinText = await cliLib.readStdin(process.stdin);
-    } catch (err) {
-      if (opts.writeOutput !== false) {
-        if (harness === 'agy') process.stdout.write('{}\n');
-        if (harness !== 'opencode') process.stderr.write(`${cliLib.errorText(err)}\n`);
-      }
-      return 0;
-    }
+  let harness;
+  let event;
+  try {
+    ({ harness, event } = parseArgs(argv));
+  } catch (err) {
+    // A broken hook must never break an agent turn: report and exit 0.
+    // (No installed harness passes extra args, so strict parsing via
+    // cliLib.parseArgs does not reject any real invocation.)
+    if (opts.writeOutput !== false) process.stderr.write(`${cliLib.errorText(err)}\n`);
+    return 0;
   }
-  const result = await runHook({ harness, event, stdinText }, opts);
+  let stdinText;
+  try {
+    stdinText = await cliLib.readStdin(process.stdin);
+  } catch (err) {
+    if (opts.writeOutput !== false) {
+      if (harness === 'agy') process.stdout.write('{}\n');
+      if (harness !== 'opencode') process.stderr.write(`${cliLib.errorText(err)}\n`);
+    }
+    return 0;
+  }
+  const payload = parseHookPayloadText(stdinText);
+  const result = await runHook({ harness, event, payload }, opts);
   if (opts.writeOutput !== false) {
     const out = opts.stdout || process.stdout;
     const errOut = opts.stderr || process.stderr;
@@ -264,6 +254,5 @@ if (require.main === module) {
 
 module.exports = {
   parseArgs,
-  normalizePayload,
   runHook,
 };

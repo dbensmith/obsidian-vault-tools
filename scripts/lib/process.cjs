@@ -12,11 +12,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync: defaultSpawnSync } = require('node:child_process');
-const { homeDirOf } = require('./config.cjs');
-
-function errText(err) {
-  return err && err.message ? String(err.message) : String(err);
-}
+const { homeDirOf, machineBaseDir, trimmedEnvValue } = require('./config.cjs');
 
 function toText(v) {
   if (v === null || v === undefined) return '';
@@ -29,10 +25,11 @@ function trimField(v, trim) {
 }
 
 // Normalise spawnSync results and the fake-runner shapes used across this
-// repo (numbers, strings, {status|exitCode|code, stdout, stderr, out,
-// error}) to the one contract above. `out` is the first non-empty of an
-// explicit `out`, else stdout+stderr: a fake returning {out:'',
-// stdout:'{}'} must parse '{}' (systemd.cjs variant, CORE-1).
+// repo (numbers, strings, {status, stdout, stderr, out, error}) to the one
+// contract above. `status` is the only exit-code field: fakes must return
+// it (real spawnSync does). `out` is the first non-empty of an explicit
+// `out`, else stdout+stderr: a fake returning {out:'', stdout:'{}'} must
+// parse '{}' (systemd.cjs variant, CORE-1).
 function normalizeRunResult(raw, opts = {}) {
   const trim = opts.trim !== false;
   const build = (status, stdout, stderr, out, error) => ({
@@ -50,8 +47,6 @@ function normalizeRunResult(raw, opts = {}) {
   let status;
   if (error) status = -1;
   else if (typeof raw.status === 'number' && Number.isFinite(raw.status)) status = raw.status;
-  else if (typeof raw.exitCode === 'number' && Number.isFinite(raw.exitCode)) status = raw.exitCode;
-  else if (typeof raw.code === 'number' && Number.isFinite(raw.code)) status = raw.code;
   else status = -1;
 
   const stdout = raw.stdout !== undefined ? raw.stdout : '';
@@ -88,6 +83,8 @@ function pathMod(platform) {
   return platform === 'win32' ? path.win32 : path.posix;
 }
 
+// The one existsSync option resolver: an injected opts.existsSync function,
+// else real fs.existsSync. Exported for callers that accept the same option.
 function existsOf(opts) {
   return typeof opts.existsSync === 'function' ? opts.existsSync : (p) => fs.existsSync(p);
 }
@@ -215,17 +212,9 @@ function firstLine(text) {
 
 function defaultMiseDataDir(opts, platform) {
   const env = opts.env || process.env;
-  const home = homeDirOf(opts);
-  if (typeof env.MISE_DATA_DIR === 'string' && env.MISE_DATA_DIR.trim()) return env.MISE_DATA_DIR.trim();
-  if (typeof env.XDG_DATA_HOME === 'string' && env.XDG_DATA_HOME.trim()) {
-    return path.join(env.XDG_DATA_HOME.trim(), 'mise');
-  }
-  if (platform === 'win32') {
-    const base = (typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim())
-      ? env.LOCALAPPDATA.trim() : path.join(home, 'AppData', 'Local');
-    return path.join(base, 'mise');
-  }
-  return path.join(home, '.local', 'share', 'mise');
+  const miseDataDir = trimmedEnvValue(env, 'MISE_DATA_DIR');
+  if (miseDataDir) return miseDataDir;
+  return pathMod(platform).join(machineBaseDir('data', { ...opts, env, platform }), 'mise');
 }
 
 function pathSegments(p) {
@@ -302,7 +291,7 @@ function nodeCacheKey(opts, platform) {
   return JSON.stringify([
     platform,
     homeDirOf(opts),
-    env.MISE_DATA_DIR || '', env.XDG_DATA_HOME || '', env.LOCALAPPDATA || '',
+    trimmedEnvValue(env, 'MISE_DATA_DIR') || '', trimmedEnvValue(env, 'XDG_DATA_HOME') || '', trimmedEnvValue(env, 'LOCALAPPDATA') || '',
     opts.miseWhereNode === undefined ? null : String(opts.miseWhereNode),
     opts.miseWhichNode === undefined ? null : String(opts.miseWhichNode),
     opts.nodeVersion || '', opts.execPath || '', opts.misePath === undefined ? null : opts.misePath,
@@ -321,7 +310,8 @@ function resolveNodeUncached(opts) {
   const addDataDir = (d) => {
     if (typeof d === 'string' && d.trim() && !dataDirs.includes(d.trim())) dataDirs.push(d.trim());
   };
-  if (typeof env.MISE_DATA_DIR === 'string' && env.MISE_DATA_DIR.trim()) addDataDir(env.MISE_DATA_DIR.trim());
+  const miseDataDir = trimmedEnvValue(env, 'MISE_DATA_DIR');
+  if (miseDataDir) addDataDir(miseDataDir);
   if (wherePath) addDataDir(inferMiseDataDir(wherePath, platform));
   addDataDir(defaultMiseDataDir(opts, platform));
 
@@ -428,6 +418,7 @@ async function pollUntilAsync(fn, opts = {}) {
 }
 
 module.exports = {
+  existsOf,
   normalizeRunResult,
   runSync,
   which,

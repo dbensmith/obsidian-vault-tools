@@ -34,7 +34,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const processLib = require('./process.cjs');
 const cliLib = require('./cli.cjs');
-const { SECRETS_TEMPLATE_FILE } = require('./config.cjs');
+const { SECRETS_TEMPLATE_FILE, OP_INSTALL_URL } = require('./config.cjs');
 
 const TEMPLATE_FILE = SECRETS_TEMPLATE_FILE;
 const BATCH_HELPER = path.join(__dirname, 'secrets-batch-helper.cjs');
@@ -83,6 +83,22 @@ function runOpCommand(args, opts = {}) {
 
 function isOpAuthError(text) {
   return OP_AUTH_RE.test(String(text === null || text === undefined ? '' : text));
+}
+
+// The one hint for a failed `op` invocation (config-init and config-check):
+// the install line when the binary is missing, the sign-in/locked line when
+// the output looks like an auth error, and '' for anything else (the caller
+// then prints its own command-specific failure). Callers print or throw it;
+// it never includes secret values or references.
+function opFailureHint(result) {
+  if (result && result.error && result.error.code === 'ENOENT') {
+    return `\`op\` (1Password CLI) was not found on PATH — install it from ${OP_INSTALL_URL} and re-run`;
+  }
+  const text = String((result && (result.out || result.stderr || result.stdout)) || '');
+  if (isOpAuthError(text)) {
+    return '`op` is not signed in (or 1Password is locked): run `op signin` first — on a headless machine use `op signin` or OP_SERVICE_ACCOUNT_TOKEN';
+  }
+  return '';
 }
 
 // Parse the dotenv subset used by secrets.env.tpl: KEY=VALUE lines, blank and
@@ -298,79 +314,69 @@ function createSecrets(opts = {}) {
     }
   }
 
-  return { getSecret, getSecretRef, resolveBatch };
+  return { getSecret, getSecretRef, hasSecret, resolveBatch };
 }
 
-// One coercion from anything secrets-shaped to a full secrets object
-// (CORE-3/SETUP-1, replacing common.makeSecrets, setup normalizeSecrets/
-// secretsFor, and the duplicated batch-or-loop fallbacks). Input may be:
-//   - a createSecrets() result (or any object with getSecret/getSecretRef/
-//     resolveBatch functions): missing members are synthesized --
-//     resolveBatch loops getSecret with ''/null -> null coercion,
-//     getSecret delegates to resolveBatch([name]) catching errors to null,
-//     and a missing getSecretRef is a stub returning null (so callers
-//     checking `ref === null` fall back to the resolved value instead of
-//     reporting "not configured" for a {getSecret}-only fake);
-//   - { secrets: {...} }: unwrapped, then treated as above;
-//   - construction opts ({env, template, templateText, templatePath,
-//     runBatch, opRun, run, ...}) with no functions: delegated to
-//     createSecrets(). Empty/null input likewise yields createSecrets({}).
-// Always returns { getSecret, getSecretRef, hasSecret, resolveBatch }.
+// Normalize one secrets source to the full secrets interface
+// { getSecret, getSecretRef, hasSecret, resolveBatch }.
+//
+// The one input shape is the deps bag callers already hold: a flat object
+// carrying any of the secrets members (getSecret, getSecretRef, hasSecret,
+// resolveBatch) and/or createSecrets construction options (env, template,
+// templatePath, templateText, runBatch, opRun, tmpDir, timeout, helperPath).
+// `deps.secrets`, when present, is that source (never a second nested shape).
+// Missing members are synthesized:
+//   - resolveBatch loops getSecret with ''/null -> null coercion,
+//   - getSecret delegates to resolveBatch([name]) catching errors to null,
+//   - getSecretRef is a null stub (so callers checking `ref === null` fall
+//     back to the resolved value instead of reporting "not configured" for
+//     a {getSecret}-only fake),
+//   - hasSecret asks getSecretRef when it is real, else getSecret.
+// With no secrets functions at all the bag is construction options and
+// createSecrets() owns the result (hasSecret included).
 function adaptSecrets(deps = {}) {
   const source = deps && typeof deps === 'object' ? deps : {};
   const input = source.secrets && typeof source.secrets === 'object' ? source.secrets : source;
   const hasFn = (k) => typeof input[k] === 'function';
-  if (hasFn('getSecret') || hasFn('getSecretRef') || hasFn('resolveBatch')) {
-    const baseGetSecret = hasFn('getSecret') ? input.getSecret : null;
-    const baseGetSecretRef = hasFn('getSecretRef') ? input.getSecretRef : null;
-    const baseResolveBatch = hasFn('resolveBatch') ? input.resolveBatch : null;
-    const getSecretRef = baseGetSecretRef || (() => null);
-    const resolveBatch = baseResolveBatch || ((names, callOpts = {}) => {
-      const out = {};
-      for (const n of names || []) {
-        const name = String(n);
-        let v = null;
-        try { v = baseGetSecret ? baseGetSecret(name, callOpts) : null; } catch { v = null; }
-        out[name] = v === undefined || v === null || v === '' ? null : String(v);
-      }
-      return out;
-    });
-    const getSecret = baseGetSecret || ((name, callOpts = {}) => {
-      try {
-        const v = resolveBatch([name], callOpts)[name];
-        return v === undefined || v === null || v === '' ? null : String(v);
-      } catch { return null; }
-    });
-    const hasSecret = hasFn('hasSecret') ? input.hasSecret : (name, callOpts = {}) => {
-      try {
-        if (baseGetSecretRef) return getSecretRef(name, callOpts) !== null;
-        const v = getSecret(name, callOpts);
-        return v !== null && v !== undefined && v !== '';
-      } catch { return false; }
-    };
-    return { getSecret, getSecretRef, hasSecret, resolveBatch };
+  if (!hasFn('getSecret') && !hasFn('getSecretRef') && !hasFn('hasSecret') && !hasFn('resolveBatch')) {
+    return createSecrets(source);
   }
-    const created = createSecrets({
-      env: source.env,
-      templatePath: source.templatePath,
-      template: source.template,
-      templateText: source.templateText,
-      runBatch: source.runBatch,
-      opRun: source.opRun,
-      tmpDir: source.tmpDir,
-      timeout: source.timeout,
-      helperPath: source.helperPath,
-    });
-    // A createSecrets result is a functions-bearing input: re-enter the
-    // synthesis branch so hasSecret comes from getSecretRef, one rule only.
-    return adaptSecrets(created);
-  }
+  const baseGetSecret = hasFn('getSecret') ? input.getSecret : null;
+  const baseGetSecretRef = hasFn('getSecretRef') ? input.getSecretRef : null;
+  const baseResolveBatch = hasFn('resolveBatch') ? input.resolveBatch : null;
+  const getSecretRef = baseGetSecretRef || (() => null);
+  const resolveBatch = baseResolveBatch || ((names, callOpts = {}) => {
+    const out = {};
+    for (const n of names || []) {
+      const name = String(n);
+      let v = null;
+      try { v = baseGetSecret ? baseGetSecret(name, callOpts) : null; } catch { v = null; }
+      out[name] = v === undefined || v === null || v === '' ? null : String(v);
+    }
+    return out;
+  });
+  const getSecret = baseGetSecret || ((name, callOpts = {}) => {
+    try {
+      const v = resolveBatch([name], callOpts)[name];
+      return v === undefined || v === null || v === '' ? null : String(v);
+    } catch { return null; }
+  });
+  const hasSecret = hasFn('hasSecret') ? input.hasSecret : (name, callOpts = {}) => {
+    try {
+      if (baseGetSecretRef) return getSecretRef(name, callOpts) !== null;
+      const v = getSecret(name, callOpts);
+      return v !== null && v !== undefined && v !== '';
+    } catch { return false; }
+  };
+  return { getSecret, getSecretRef, hasSecret, resolveBatch };
+}
 
 module.exports = {
   NAME_RE,
   ACCOUNT_SECRET_NAMES,
   E2EE_SECRET_PREFIX,
   isOpAuthError,
+  opFailureHint,
   parseSecretsTemplate,
   e2eeSecretName,
   redactSecrets,

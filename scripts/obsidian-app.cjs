@@ -16,9 +16,8 @@
 //      avoid `obsidian://open` if the vault already responds to CLI targeting, and re-minimize
 //      via CLI `eval` if `obsidian://open` restored/focused a window.
 
-const fs = require('node:fs');
 const path = require('node:path');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 
 const configLib = require('./lib/config.cjs');
 const fsLib = require('./lib/fs.cjs');
@@ -29,7 +28,8 @@ const SW_SHOWMINNOACTIVE = 7;
 
 function getObsidianJsonPath(opts = {}) {
   const env = opts.env || process.env;
-  if (env.OBSIDIAN_JSON_PATH) return env.OBSIDIAN_JSON_PATH;
+  const jsonPath = configLib.trimmedEnvValue(env, 'OBSIDIAN_JSON_PATH');
+  if (jsonPath) return jsonPath;
   return path.join(configLib.appConfigDir({
     env,
     platform: opts.platform || process.platform,
@@ -64,12 +64,16 @@ function findRegisteredVault(vaultDir, obsJson = readObsidianJson()) {
   return registeredVaults(obsJson).find((v) => configLib.pathKey(v.path) === target) || null;
 }
 
-// Standard Windows install locations for one Obsidian binary name.
+// Standard Windows install locations for one Obsidian binary name. The
+// per-user base is lib/config's machineBaseDir('state') on win32
+// ($LOCALAPPDATA or ~/AppData/Local, trimmed); joins are win32 throughout.
 function obsidianInstallCandidates(env, opts, filename) {
-  const home = configLib.homeDirOf(opts);
+  const win = path.win32;
+  const localBase = configLib.machineBaseDir('state', { env, platform: 'win32', homedir: opts.homedir });
+  const programFiles = configLib.trimmedEnvValue(env, 'ProgramFiles') || 'C:\\Program Files';
   return [
-    path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Programs', 'Obsidian', filename),
-    path.join(env.ProgramFiles || 'C:\\Program Files', 'Obsidian', filename),
+    win.join(localBase, 'Programs', 'Obsidian', filename),
+    win.join(programFiles, 'Obsidian', filename),
   ];
 }
 
@@ -89,10 +93,11 @@ function findOnPath(name, opts, platform, env, exists) {
 function findObsidianCli(opts = {}) {
   const platform = opts.platform || process.platform;
   const env = opts.env || process.env;
-  const exists = opts.existsSync || fs.existsSync;
+  const exists = processLib.existsOf(opts);
 
-  if (env.OBSIDIAN_CLI && exists(env.OBSIDIAN_CLI)) {
-    return env.OBSIDIAN_CLI;
+  const cliOverride = configLib.trimmedEnvValue(env, 'OBSIDIAN_CLI');
+  if (cliOverride && exists(cliOverride)) {
+    return cliOverride;
   }
   if (platform === 'win32') {
     for (const c of obsidianInstallCandidates(env, opts, 'Obsidian.com')) {
@@ -110,10 +115,11 @@ function findObsidianCli(opts = {}) {
 function findObsidianExe(opts = {}) {
   const platform = opts.platform || process.platform;
   const env = opts.env || process.env;
-  const exists = opts.existsSync || fs.existsSync;
+  const exists = processLib.existsOf(opts);
 
-  if (env.OBSIDIAN_EXE && exists(env.OBSIDIAN_EXE)) {
-    return env.OBSIDIAN_EXE;
+  const exeOverride = configLib.trimmedEnvValue(env, 'OBSIDIAN_EXE');
+  if (exeOverride && exists(exeOverride)) {
+    return exeOverride;
   }
   if (platform === 'win32') {
     for (const c of obsidianInstallCandidates(env, opts, 'Obsidian.exe')) {
@@ -130,23 +136,22 @@ function findObsidianExe(opts = {}) {
 function isObsidianRunning(opts = {}) {
   if (typeof opts.isRunning === 'function') return Boolean(opts.isRunning());
   const platform = opts.platform || process.platform;
-  const runSync = opts.spawnSync || spawnSync;
+  const run = (cmd, args) => processLib.runSync(cmd, args, {
+    encoding: 'utf8',
+    timeout: 5000,
+    windowsHide: true,
+    spawnSync: opts.spawnSync,
+  });
 
   if (platform === 'win32') {
-    const r = runSync('tasklist', ['/FI', 'IMAGENAME eq Obsidian.exe', '/NH', '/FO', 'CSV'], {
-      encoding: 'utf8',
-      timeout: 5000,
-      windowsHide: true,
-    });
-    if (!r || r.error || r.status !== 0) return false;
+    const r = run('tasklist', ['/FI', 'IMAGENAME eq Obsidian.exe', '/NH', '/FO', 'CSV']);
+    if (r.status !== 0) return false;
     return /"Obsidian\.exe"/i.test(r.stdout || '');
   }
   if (platform === 'darwin') {
-    const r = runSync('pgrep', ['-x', 'Obsidian'], { encoding: 'utf8', timeout: 5000 });
-    return Boolean(r && !r.error && r.status === 0);
+    return run('pgrep', ['-x', 'Obsidian']).status === 0;
   }
-  const r = runSync('pgrep', ['-x', 'obsidian'], { encoding: 'utf8', timeout: 5000 });
-  return Boolean(r && !r.error && r.status === 0);
+  return run('pgrep', ['-x', 'obsidian']).status === 0;
 }
 
 function runObsidianCli(cliPath, args, opts = {}) {
@@ -296,14 +301,14 @@ function minimizeObsidianWindowsWin32(opts = {}) {
   const platform = opts.platform || process.platform;
   if (platform !== 'win32') return { ok: true, count: 0 };
   if (typeof opts.minimizeWin32 === 'function') return opts.minimizeWin32();
-  const runSync = opts.spawnSync || spawnSync;
   const psExe = opts.psExe || 'powershell.exe';
-  const r = runSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', buildWindowsMinimizeScript()], {
+  const r = processLib.runSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', buildWindowsMinimizeScript()], {
     encoding: 'utf8',
     timeout: 10000,
     windowsHide: true,
+    spawnSync: opts.spawnSync,
   });
-  return { ok: Boolean(r && !r.error && r.status === 0), count: Number((r && r.stdout || '0').trim()) || 0 };
+  return { ok: r.status === 0, count: Number((r.stdout || '0').trim()) || 0 };
 }
 
 function launchObsidianMinimized(exePath, opts = {}) {
@@ -312,32 +317,28 @@ function launchObsidianMinimized(exePath, opts = {}) {
     return { ok: true };
   }
   const platform = opts.platform || process.platform;
-  const runSync = opts.spawnSync || spawnSync;
   const spawnFn = opts.spawn || spawn;
 
   if (platform === 'win32') {
     const psExe = opts.psExe || 'powershell.exe';
-    const script = buildWindowsMinimizedLaunchScript(exePath);
-    const r = runSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+    const runPs = (script) => processLib.runSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', script], {
       encoding: 'utf8',
       timeout: 15000,
       windowsHide: true,
+      spawnSync: opts.spawnSync,
     });
-    if (r && !r.error && r.status === 0) {
+    const r = runPs(buildWindowsMinimizedLaunchScript(exePath));
+    if (r.status === 0) {
       const pid = Number((r.stdout || '').trim());
       return { ok: true, pid: Number.isFinite(pid) && pid > 0 ? pid : undefined };
     }
     // Fallback to Start-Process -WindowStyle Minimized if Add-Type is blocked by policy
     const escaped = String(exePath).replace(/'/g, "''");
-    const fb = runSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', `Start-Process -FilePath '${escaped}' -WindowStyle Minimized`], {
-      encoding: 'utf8',
-      timeout: 15000,
-      windowsHide: true,
-    });
-    if (fb && !fb.error && fb.status === 0) return { ok: true, fallback: 'Start-Process' };
+    const fb = runPs(`Start-Process -FilePath '${escaped}' -WindowStyle Minimized`);
+    if (fb.status === 0) return { ok: true, fallback: 'Start-Process' };
     return {
       ok: false,
-      reason: `${(r && (r.stderr || r.stdout)) || (r && r.error && r.error.message) || 'CreateProcess failed'}`.trim(),
+      reason: (r.stderr || r.stdout || (r.error ? fsLib.errorText(r.error) : '') || 'CreateProcess failed').trim(),
     };
   }
 
@@ -413,11 +414,15 @@ function ensureObsidianRunning(cliPath, opts = {}) {
 function openVaultUriRaw(vaultDir, opts = {}) {
   if (typeof opts.openVault === 'function') return opts.openVault(vaultDir);
   const platform = opts.platform || process.platform;
-  const runSync = opts.spawnSync || spawnSync;
   const uri = `obsidian://open?path=${encodeURIComponent(path.resolve(vaultDir))}`;
-  if (platform === 'win32') return runSync('cmd', ['/c', 'start', '', uri], { encoding: 'utf8', windowsHide: true });
-  if (platform === 'darwin') return runSync('open', ['-g', uri], { encoding: 'utf8' });
-  return runSync('xdg-open', [uri], { encoding: 'utf8' });
+  const run = (cmd, args) => processLib.runSync(cmd, args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    spawnSync: opts.spawnSync,
+  });
+  if (platform === 'win32') return run('cmd', ['/c', 'start', '', uri]);
+  if (platform === 'darwin') return run('open', ['-g', uri]);
+  return run('xdg-open', [uri]);
 }
 
 function openVaultMinimized(vaultDir, opts = {}) {

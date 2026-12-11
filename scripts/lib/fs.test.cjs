@@ -9,6 +9,17 @@ const {
 } = require('./fs.cjs');
 const { tmpDir, cleanupDir, withTmpDir } = require('./test-helpers.cjs');
 
+describe('errorText (the one error-to-string helper)', () => {
+  it('prefers message, else String(err), and is the same function cli.cjs re-exports', () => {
+    const { errorText } = require('./fs.cjs');
+    assert.equal(errorText(new Error('boom')), 'boom');
+    assert.equal(errorText('plain'), 'plain');
+    assert.equal(errorText(null), 'null');
+    assert.equal(errorText({ message: 'obj' }), 'obj');
+    assert.equal(require('./cli.cjs').errorText, errorText);
+  });
+});
+
 describe('readText / serializeJson', () => {
   it('reads existing text and returns null for a missing file', async () => {
     await withTmpDir('fs-read-', (dir) => {

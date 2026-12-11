@@ -9,16 +9,29 @@ const {
   assertDesktopSyncDisconnected,
   disconnectDesktopSync,
   desktopSync,
-  parseHarnessFlag,
   verifyAgentHooks,
   waitForVaultReady,
   syncVault,
   headlessSync,
 } = require('./setup-machine.cjs');
 const common = require('./obsidian-sync/common.cjs');
+const configLib = require('./lib/config.cjs');
 const { createSecrets } = require('./lib/secrets.cjs');
 const { resolveNode } = require('./lib/process.cjs');
 const { fakeRunBatch, tmpDir, cleanupDir, collectLogs } = require('./lib/test-helpers.cjs');
+const { missingMiseTasks } = require('./test-guards.cjs');
+
+// Run fn with a temporary config/sync.config.json holding cfg (the lib
+// loader's one config input is a file path), and no local override.
+function withConfig(cfg, fn) {
+  const dir = tmpDir('setup-cfg-');
+  const configFile = path.join(dir, 'sync.config.json');
+  fs.writeFileSync(configFile, JSON.stringify(cfg), 'utf8');
+  const opts = { configFile, localConfigFile: path.join(dir, 'missing.local.json') };
+  return Promise.resolve()
+    .then(() => fn(opts))
+    .finally(() => cleanupDir(dir));
+}
 const {
   ensureGitHooksPath,
   ensureLocalConfig,
@@ -108,9 +121,9 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
     );
   });
 
-  it('assertDesktopSyncDisconnected fails closed when desktop Sync is connected (=> true)', () => {
+  it('assertDesktopSyncDisconnected fails closed when desktop Sync is connected', () => {
     const mockCommon = {
-      run: () => ({ status: 0, out: '=> true' }),
+      run: () => ({ status: 0, out: '=> {"connected":true,"vaultName":"Notes"}' }),
       obLinked: () => false,
     };
 
@@ -120,12 +133,12 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
     );
   });
 
-  it('disconnectDesktopSync returns without calling unsetup when already disconnected (=> false)', async () => {
+  it('disconnectDesktopSync returns without calling unsetup when already disconnected', async () => {
     const calls = [];
     const mockCommon = {
       run: (cmd, args) => {
         calls.push([cmd, ...args]);
-        return { status: 0, out: '=> false' };
+        return { status: 0, out: '=> {"connected":false,"vaultName":""}' };
       },
     };
 
@@ -135,7 +148,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
     assert.match(calls[0][3], /vaultId/);
   });
 
-  it('disconnectDesktopSync calls unsetup(), re-verifies => false, and does not modify core-plugins.json', async () => {
+  it('disconnectDesktopSync calls unsetup(), re-verifies disconnected, and does not modify core-plugins.json', async () => {
     const tmpVaultDir = tmpDir('setup-vault-');
     try {
       const obsidianDir = path.join(tmpVaultDir, '.obsidian');
@@ -156,7 +169,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
               connected = false;
               return { status: 0, out: '=> false' };
             }
-            return { status: 0, out: `=> ${connected}` };
+            return { status: 0, out: `=> ${JSON.stringify({ connected, vaultName: connected ? 'Notes' : '' })}` };
           }
           return { status: 0, out: 'ok' };
         },
@@ -165,7 +178,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
 
       const res = await disconnectDesktopSync(mockCommon, testVault, [path.resolve(tmpVaultDir)], fastOpts);
       assert.deepEqual(res, { status: 'disconnected', disconnectedNow: true });
-      assert.equal(calls.length, 3); // initial check => true, unsetup => false, re-verify => false
+      assert.equal(calls.length, 3); // initial check connected, unsetup, re-verify disconnected
       assert.match(calls[1][3], /unsetup\(\)/);
       assert.equal(fs.readFileSync(corePluginsPath, 'utf8'), initialCorePlugins);
     } finally {
@@ -192,7 +205,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
             connected = false;
             return { status: 0, out: '=> false' };
           }
-          return { status: 0, out: `=> ${connected}` };
+          return { status: 0, out: `=> ${JSON.stringify({ connected, vaultName: connected ? 'Notes' : '' })}` };
         }
         return { status: 0, out: 'ok' };
       },
@@ -218,7 +231,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
         if (isObsCli(cmd)) {
           const codeArg = args.find((a) => a.startsWith('code=')) || '';
           if (codeArg.includes('unsetup')) return { status: 0, out: '=> false' };
-          return { status: 0, out: '=> true' };
+          return { status: 0, out: '=> {"connected":true,"vaultName":"Notes"}' };
         }
         throw new Error(`Unexpected command: ${cmd}`);
       },
@@ -237,7 +250,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
         if (isObsCli(cmd)) {
           const codeArg = args.find((a) => a.startsWith('code=')) || '';
           if (codeArg.includes('unsetup')) return { status: 1, out: 'Error: unsetup failed' };
-          return { status: 0, out: '=> true' };
+          return { status: 0, out: '=> {"connected":true,"vaultName":"Notes"}' };
         }
         throw new Error(`Unexpected command: ${cmd}`);
       },
@@ -252,7 +265,6 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
   it('aborts headlessSync before linking when vault cannot be opened/verified', async () => {
     const calls = [];
     const mockCommon = {
-      loadConfig: () => cfg,
       obAccountCheck: () => ({ result: 'ok', out: '"Notes"' }),
       obLinked: () => false,
       run: (cmd, args) => {
@@ -262,20 +274,22 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
       },
     };
 
-    await assert.rejects(
-      () => headlessSync(mockCommon, [path.resolve(vault.path)], { ...fastOpts, openVault: () => ({ status: 0, out: '' }) }),
-      /cannot verify desktop Sync is disconnected/i
-    );
+    await withConfig(cfg, async (cfgOpts) => {
+      await assert.rejects(
+        () => headlessSync(mockCommon, [path.resolve(vault.path)], { ...fastOpts, ...cfgOpts, openVault: () => ({ status: 0, out: '' }) }),
+        /cannot verify desktop Sync is disconnected/i
+      );
+    });
     assert.equal(calls.some((c) => c[0] === 'ob'), false);
     assert.equal(calls.some((c) => c[0] === 'schtasks' || c[0] === 'taskkill'), false);
   });
 
-  it('allows syncVault when Obsidian.com eval confirms desktop Sync is disconnected (=> false)', async () => {
+  it('allows syncVault when Obsidian.com eval confirms desktop Sync is disconnected', async () => {
     const calls = [];
     const mockCommon = {
       run: (cmd, args) => {
         calls.push([cmd, ...args]);
-        if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+        if (isObsCli(cmd)) return { status: 0, out: '=> {"connected":false,"vaultName":""}' };
         return { status: 0, out: 'ok' };
       },
       obLinked: () => true,
@@ -295,7 +309,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
       const mockCommon = {
         run: (cmd, args) => {
           order.push([cmd, ...args]);
-          if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+          if (isObsCli(cmd)) return { status: 0, out: '=> {"connected":false,"vaultName":""}' };
           return { status: 0, out: 'ok' };
         },
         obLinked: () => false,
@@ -356,7 +370,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
       const mockCommon = {
         run: (cmd, args) => {
           calls.push([cmd, ...args]);
-          if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+          if (isObsCli(cmd)) return { status: 0, out: '=> {"connected":false,"vaultName":""}' };
           return { status: 0, out: 'ok' };
         },
         obLinked: () => false,
@@ -388,7 +402,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
       const mockCommon = {
         run: (cmd, args) => {
           calls.push([cmd, ...args]);
-          if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+          if (isObsCli(cmd)) return { status: 0, out: '=> {"connected":false,"vaultName":""}' };
           return { status: 0, out: 'ok' };
         },
         obLinked: () => false,
@@ -416,7 +430,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
       const mockCommon = {
         run: (cmd, args) => {
           calls.push([cmd, ...args]);
-          if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+          if (isObsCli(cmd)) return { status: 0, out: '=> {"connected":false,"vaultName":""}' };
           return { status: 0, out: 'ok' };
         },
         obLinked: () => false,
@@ -438,12 +452,12 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
 
 describe('setup-machine.cjs desktop role and hook verification', () => {
   it('resolveMachineRole defaults to desktop on Windows/macOS and headless on GUI-less Linux', () => {
-    assert.equal(common.resolveMachineRole({ role: 'auto' }, { platform: 'win32', env: {}, local: {} }), 'desktop');
-    assert.equal(common.resolveMachineRole({ role: 'auto' }, { platform: 'darwin', env: {}, local: {} }), 'desktop');
-    assert.equal(common.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: {}, local: {} }), 'headless');
-    assert.equal(common.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: { DISPLAY: ':0' }, local: {} }), 'desktop');
-    assert.equal(common.resolveMachineRole({ role: 'auto' }, { platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: 'headless' }, local: {} }), 'headless');
-    assert.equal(common.resolveMachineRole({ role: 'auto' }, { role: 'headless', platform: 'win32', env: {}, local: {} }), 'headless');
+    assert.equal(configLib.resolveMachineRole({ role: 'auto' }, { platform: 'win32', env: {} }), 'desktop');
+    assert.equal(configLib.resolveMachineRole({ role: 'auto' }, { platform: 'darwin', env: {} }), 'desktop');
+    assert.equal(configLib.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: {} }), 'headless');
+    assert.equal(configLib.resolveMachineRole({ role: 'auto' }, { platform: 'linux', env: { DISPLAY: ':0' } }), 'desktop');
+    assert.equal(configLib.resolveMachineRole({ role: 'auto' }, { platform: 'win32', env: { OBSIDIAN_MACHINE_ROLE: 'headless' } }), 'headless');
+    assert.equal(configLib.resolveMachineRole({ role: 'auto' }, { role: 'headless', platform: 'win32', env: {} }), 'headless');
   });
 
   it('legacy repo-local Claude hook cleanup is gone', () => {
@@ -454,12 +468,14 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
   it('desktopSync refuses when ob is linked for any configured vault', async () => {
     const vault = { folder: 'Notes', remoteVault: 'Notes', path: path.resolve('C:\\Users\\user\\Obsidian\\Notes') };
     const mockCommon = {
-      loadConfig: () => ({ rootPath: path.resolve('C:\\Users\\user\\Obsidian'), vaults: [vault] }),
       obLinked: () => true,
     };
-    await assert.rejects(
-      () => desktopSync(mockCommon, [vault.path], { skipPluginDeploy: true }),
-      /Desktop role refuses to proceed while `ob` Headless Sync is linked/i
+    await withConfig(
+      { rootPath: path.resolve('C:\\Users\\user\\Obsidian'), vaults: [vault] },
+      (cfgOpts) => assert.rejects(
+        () => desktopSync(mockCommon, [vault.path], { skipPluginDeploy: true, ...cfgOpts }),
+        /Desktop role refuses to proceed while `ob` Headless Sync is linked/i
+      ),
     );
   });
 
@@ -467,38 +483,32 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
     const calls = [];
     const vault = { folder: 'Notes', remoteVault: 'Notes', path: path.resolve('C:\\Users\\user\\Obsidian\\Notes') };
     const mockCommon = {
-      loadConfig: () => ({ rootPath: path.resolve('C:\\Users\\user\\Obsidian'), vaults: [vault] }),
       obLinked: () => false,
       run: (cmd, args) => {
         calls.push([cmd, ...args]);
         if (cmd.includes('Obsidian')) {
+          const codeArg = args.find((a) => a.startsWith('code=')) || '';
+          if (codeArg.includes('metadataCache.initialized')) return { status: 0, out: '=> {"init":true,"syncInit":true}' };
           return { status: 0, out: '=> {"connected":true,"vaultName":"Notes"}' };
         }
         return { status: 0, out: 'ok' };
       },
     };
 
-    await assert.doesNotReject(() => desktopSync(mockCommon, [vault.path], {
-      check: false,
-      cliCmd: 'C:\\Fake\\Obsidian.com',
-      obsJson: { cli: true, vaults: { id1: { path: vault.path, open: true } } },
-      skipPluginDeploy: true,
-      isRunning: () => true,
-      skipWin32Minimize: true,
-    }));
+    await withConfig(
+      { rootPath: path.resolve('C:\\Users\\user\\Obsidian'), vaults: [vault] },
+      (cfgOpts) => assert.doesNotReject(() => desktopSync(mockCommon, [vault.path], {
+        check: false,
+        cliPath: 'C:\\Fake\\Obsidian.com',
+        obsJson: { cli: true, vaults: { id1: { path: vault.path, open: true } } },
+        skipPluginDeploy: true,
+        isRunning: () => true,
+        skipWin32Minimize: true,
+        ...cfgOpts,
+      })),
+    );
 
     assert.equal(calls.some((c) => c[0].includes('Obsidian') && c.includes('vault=Notes')), true);
-  });
-
-  it('parseHarnessFlag parses --harness values in all forms', () => {
-    assert.deepEqual(parseHarnessFlag(['--harness', 'claude,agy']), ['claude', 'agy']);
-    assert.deepEqual(parseHarnessFlag(['--harness=opencode']), ['opencode']);
-    assert.deepEqual(parseHarnessFlag(['--harness', 'claude', '--harness=agy,opencode']), ['claude', 'agy', 'opencode']);
-    assert.equal(parseHarnessFlag([]), null);
-    assert.equal(parseHarnessFlag(['--check']), null);
-    // harnesses.parseHarnessList semantics: an all-unknown list selects
-    // nothing ([]), it does not fall back to "all harnesses" (null).
-    assert.deepEqual(parseHarnessFlag(['--harness', 'bogus']), []);
   });
 
   it('verifyAgentHooks writes hooks for a fake HOME and is idempotent', () => {
@@ -514,7 +524,7 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
       };
       const first = verifyAgentHooks(opts);
       assert.equal(first.find((r) => r.harness === 'claude').status, 'changed', JSON.stringify(first));
-      assert.equal(first.find((r) => r.harness === 'agy').status, 'skipped');
+      assert.equal(first.find((r) => r.harness === 'agy').status, 'skip');
       const settingsFile = path.join(home, '.claude', 'settings.json');
       assert.equal(fs.existsSync(settingsFile), true);
       const settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
@@ -661,7 +671,7 @@ describe('setup-machine.cjs sync settings safety (plugin settings must keep sync
     const mockCommon = {
       run: (cmd, args) => {
         calls.push([cmd, ...args]);
-        if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+        if (isObsCli(cmd)) return { status: 0, out: '=> {"connected":false,"vaultName":""}' };
         return { status: 0, out: 'ok' };
       },
       obLinked: () => true,
@@ -707,7 +717,7 @@ describe('setup-machine.cjs batched E2EE resolution (one op process per batch)',
         calls,
       }),
     });
-    const out = resolveE2eeBatch({}, [vaultA, vaultB], { secrets });
+    const out = resolveE2eeBatch([vaultA, vaultB], { secrets });
     assert.deepEqual(out, { OBSIDIAN_E2EE_NOTES: 'pass-notes', OBSIDIAN_E2EE_WORK: 'pass-work' });
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0].names, ['OBSIDIAN_E2EE_NOTES', 'OBSIDIAN_E2EE_WORK']);
@@ -732,11 +742,10 @@ describe('setup-machine.cjs batched E2EE resolution (one op process per batch)',
       const cfg2 = { rootPath: tmpA, deviceName: 'test-host', vaults, defaults: {} };
       const events = [];
       const mockCommon = {
-        loadConfig: () => cfg2,
         obAccountCheck: () => ({ result: 'ok', out: '"Notes" "Work"' }),
         obLinked: () => false,
         run: (cmd, args) => {
-          if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+          if (isObsCli(cmd)) return { status: 0, out: '=> {"connected":false,"vaultName":""}' };
           events.push(`ob:${args[0]}:${args.includes('pass-notes') || args.includes('pass-work') ? 'with-e2ee' : 'plain'}`);
           return { status: 0, out: 'ok' };
         },
@@ -755,16 +764,25 @@ describe('setup-machine.cjs batched E2EE resolution (one op process per batch)',
           })(tmpFile, names);
         },
       });
-      await headlessSync(mockCommon, [path.resolve(tmpA), path.resolve(tmpB)], {
-        timeoutMs: 20,
-        pollMs: 1,
-        sleep: async () => {},
-        isRunning: () => true,
-        skipWin32Minimize: true,
-        skipPluginDeploy: true,
-        skipSystemdTimer: true,
-        secrets,
-      });
+      const cfgDir = tmpDir('setup-cfg-');
+      const configFile = path.join(cfgDir, 'sync.config.json');
+      fs.writeFileSync(configFile, JSON.stringify(cfg2), 'utf8');
+      try {
+        await headlessSync(mockCommon, [path.resolve(tmpA), path.resolve(tmpB)], {
+          timeoutMs: 20,
+          pollMs: 1,
+          sleep: async () => {},
+          isRunning: () => true,
+          skipWin32Minimize: true,
+          skipPluginDeploy: true,
+          skipSystemdTimer: true,
+          secrets,
+          configFile,
+          localConfigFile: path.join(cfgDir, 'missing.local.json'),
+        });
+      } finally {
+        cleanupDir(cfgDir);
+      }
       assert.equal(batchCalls.length, 1, 'exactly one batch for all vaults needing linking');
       assert.deepEqual(batchCalls[0], ['OBSIDIAN_E2EE_NOTES', 'OBSIDIAN_E2EE_WORK']);
       const batchIdx = events.indexOf('batch');
@@ -864,16 +882,8 @@ describe('setup-machine.cjs local config seeding and git hooks path', () => {
   });
 
   it('every mise task named by setup-machine and rules-sync exists in mise.toml', () => {
-    const miseToml = fs.readFileSync(path.join(__dirname, '..', 'mise.toml'), 'utf8');
-    const tasks = new Set([...miseToml.matchAll(/^\[tasks\."?([A-Za-z0-9:-]+)"?\]/gm)].map((m) => m[1]));
-    assert.ok(tasks.size > 0);
-    for (const file of ['setup-machine.cjs', path.join('obsidian-plugins', 'rules-sync.cjs')]) {
-      const src = fs.readFileSync(path.join(__dirname, file), 'utf8');
-      const named = [...src.matchAll(/mise run ([a-z][a-z0-9:-]*)/g)].map((m) => m[1]);
-      assert.ok(named.length > 0, `${file} should name at least one mise task`);
-      for (const task of named) {
-        assert.ok(tasks.has(task), `${file} names unknown mise task: ${task}`);
-      }
-    }
+    const files = ['setup-machine.cjs', path.join('obsidian-plugins', 'rules-sync.cjs')]
+      .map((file) => path.join(__dirname, file));
+    assert.deepEqual(missingMiseTasks(files), []);
   });
 });

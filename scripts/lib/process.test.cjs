@@ -3,7 +3,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { normalizeRunResult, runSync, which, resolveNode, sleep, pollUntil, pollUntilAsync, firstLine } = require('./process.cjs');
+const { existsOf, normalizeRunResult, runSync, which, resolveNode, sleep, pollUntil, pollUntilAsync, firstLine } = require('./process.cjs');
 const { tmpDir, cleanupDir } = require('./test-helpers.cjs');
 
 describe('normalizeRunResult', () => {
@@ -24,9 +24,12 @@ describe('normalizeRunResult', () => {
     assert.equal(normalizeRunResult({ status: 0, out: 'kept', stdout: '{}' }).out, 'kept');
   });
 
-  it('keeps exitCode/code fallbacks and forces -1 when error is present', () => {
-    assert.equal(normalizeRunResult({ exitCode: 3 }).status, 3);
-    assert.equal(normalizeRunResult({ code: 2 }).status, 2);
+  it('reads the exit code from status only and forces -1 when error is present', () => {
+    // status is the only exit-code field (fakes must return it, as real
+    // spawnSync does); exitCode/code-only shapes fail closed.
+    assert.equal(normalizeRunResult({ exitCode: 3 }).status, -1);
+    assert.equal(normalizeRunResult({ code: 2 }).status, -1);
+    assert.equal(normalizeRunResult({ status: 3 }).status, 3);
     const err = new Error('spawn failed');
     const r = normalizeRunResult({ status: 0, error: err });
     assert.equal(r.status, -1);
@@ -46,6 +49,18 @@ describe('normalizeRunResult', () => {
     const r = normalizeRunResult({ status: 0, stdout: '  a  ', stderr: ' b ' }, { trim: false });
     assert.equal(r.stdout, '  a  ');
     assert.equal(r.out, '  a   b ');
+  });
+});
+
+describe('existsOf (the one existsSync option resolver)', () => {
+  it('returns the injected existsSync, else a real fs.existsSync wrapper', () => {
+    const fake = (p) => p === '/fake/thing';
+    assert.equal(existsOf({ existsSync: fake }), fake);
+    const real = existsOf({});
+    assert.equal(typeof real, 'function');
+    assert.equal(real(__filename), true);
+    assert.equal(real('/definitely/not/here-obsidian-vault-tools'), false);
+    assert.equal(existsOf({ existsSync: 'not-a-function' })(__filename), true, 'a non-function option falls back to fs');
   });
 });
 

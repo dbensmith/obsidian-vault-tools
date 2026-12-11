@@ -3,8 +3,9 @@
 # Copy this example to config/pii-guard.local.txt and put one literal per
 # line there: the owner's names, domains, and hostnames that must never
 # appear in this public repo. Blank lines and lines starting with # are
-# ignored. Matching is a case-insensitive substring match, and unlike the
-# other rules it also applies inside third-party plugin bundles.
+# ignored. Matching is a case-insensitive substring match. Every text file
+# is scanned for every rule; binary files are scanned for this deny list
+# only.
 #
 # The values below are fake examples only (still commented out):
 # owner-real-name

@@ -131,6 +131,16 @@ describe('systemd unit rendering', () => {
         systemdUserDir({ homedir: home, env: {} }),
         path.join(home, '.config', 'systemd', 'user'),
       );
+      // DOC-10: a set (trimmed) XDG_CONFIG_HOME is honoured under every
+      // platform; a blank one falls back to ~/.config.
+      assert.equal(
+        systemdUserDir({ homedir: home, env: { XDG_CONFIG_HOME: ' /xdg-config ' } }),
+        path.join('/xdg-config', 'systemd', 'user'),
+      );
+      assert.equal(
+        systemdUserDir({ homedir: home, env: { XDG_CONFIG_HOME: '   ' } }),
+        path.join(home, '.config', 'systemd', 'user'),
+      );
     } finally {
       cleanupDir(home);
     }
@@ -215,14 +225,14 @@ describe('systemd timer install/check (fake systemctl)', () => {
     try {
       const fake = fakeSystemctl();
       const res = ensureSystemdTimer(installOpts(home, fake, { systemdRunning: false }));
-      assert.equal(res.status, 'skipped');
+      assert.equal(res.status, 'skip');
       assert.match(res.reason, /systemd is not running/);
       assert.match(res.reason, /\[boot\] systemd=true/);
       assert.deepEqual(fake.calls, []);
       assert.equal(fs.existsSync(path.join(home, '.config')), false);
 
       const checked = ensureSystemdTimer(installOpts(home, fake, { systemdRunning: false, check: true }));
-      assert.equal(checked.status, 'skipped', 'check mode skips too, instead of reporting drift');
+      assert.equal(checked.status, 'skip', 'check mode skips too, instead of reporting drift');
     } finally {
       cleanupDir(home);
     }
@@ -341,7 +351,14 @@ describe('setup-machine headless timer integration', () => {
           excludedFolders: [],
         },
       };
-      const cfg = { rootPath: path.resolve('C:\\Users\\user\\Obsidian'), deviceName: 'test-host', vaults: [vault] };
+      const { path: _p, ...vaultEntry } = vault;
+      const configFile = path.join(home, 'sync.config.json');
+      fs.writeFileSync(configFile, JSON.stringify({
+        root: path.resolve('C:\\Users\\user\\Obsidian'),
+        deviceName: 'test-host',
+        vaults: [vaultEntry],
+      }), 'utf8');
+      const cfgFiles = { configFile, localConfigFile: path.join(home, 'missing.local.json') };
       const fastOpts = {
         timeoutMs: 20,
         pollMs: 1,
@@ -354,7 +371,6 @@ describe('setup-machine headless timer integration', () => {
 
       // Desktop first: no timer units may appear.
       const desktopCommon = {
-        loadConfig: () => cfg,
         obLinked: () => false,
         run: (cmd) => (cmd.includes('Obsidian')
           ? { status: 0, out: '=> {"connected":true,"vaultName":"Notes"}' }
@@ -362,8 +378,9 @@ describe('setup-machine headless timer integration', () => {
       };
       await setupMachine.desktopSync(desktopCommon, [vaultPath], {
         ...fastOpts,
+        ...cfgFiles,
         check: false,
-        cliCmd: 'C:\\Fake\\Obsidian.com',
+        cliPath: 'C:\\Fake\\Obsidian.com',
         obsJson: { cli: true, vaults: { id1: { path: vaultPath, open: true } } },
         systemdRunning: true,
         homedir: home,
@@ -377,13 +394,13 @@ describe('setup-machine headless timer integration', () => {
       // Headless: timer installed after the vault sync steps.
       const fake = fakeSystemctl();
       const headlessCommon = {
-        loadConfig: () => cfg,
         obAccountCheck: () => ({ result: 'ok', out: '"Notes"' }),
         obLinked: () => true,
-        run: (cmd) => (cmd.includes('Obsidian') ? { status: 0, out: '=> false' } : { status: 0, out: 'ok' }),
+        run: (cmd) => (cmd.includes('Obsidian') ? { status: 0, out: '=> {"connected":false,"vaultName":""}' } : { status: 0, out: 'ok' }),
       };
       await setupMachine.headlessSync(headlessCommon, [vaultPath], {
         ...fastOpts,
+        ...cfgFiles,
         check: false,
         systemdRunning: true,
         homedir: home,
