@@ -1,26 +1,36 @@
 #!/usr/bin/env node
 'use strict';
-// `mise run check`: every *.test.cjs test, the PII guard over tracked
-// files, and `node --check` on every .cjs file in the repo. All stages run
-// even when an earlier one fails, so one invocation reports everything;
-// the exit code is non-zero when any stage failed.
+// `mise run check`: install the headless-linter npm deps into the
+// gitignored repo-local `.cache/obsidian-linter-deps` (npm ci from the
+// lockfile, only when missing/stale; the shared installer setup uses),
+// then every *.test.cjs test with OBSIDIAN_LINTER_DEPS pointing there,
+// the PII guard over tracked files, and `node --check` on every .cjs
+// file in the repo. All stages run even when an earlier one fails, so one
+// invocation reports everything; the exit code is non-zero when any stage
+// failed. The repo-local install keeps CI (clean home) independent of any
+// per-machine `mise run setup`.
 const path = require('node:path');
 const { REPO_ROOT } = require('./lib/config.cjs');
 const fsLib = require('./lib/fs.cjs');
 const processLib = require('./lib/process.cjs');
 const cliLib = require('./lib/cli.cjs');
 
-const SKIP_DIRS = ['.git', 'node_modules', '.handoff'];
+const SKIP_DIRS = ['.git', 'node_modules', '.handoff', '.cache'];
 
 function usage() {
-  return 'Usage: node scripts/check.cjs\n\nRuns all *.test.cjs tests, then scripts/pii-guard.cjs, then\n`node --check` on every .cjs file. Exits non-zero if any stage fails.';
+  return 'Usage: node scripts/check.cjs\n\nInstalls the headless-linter deps into .cache/obsidian-linter-deps\nwhen missing/stale, runs all *.test.cjs tests (OBSIDIAN_LINTER_DEPS\npointing there), then scripts/pii-guard.cjs, then `node --check` on\nevery .cjs file. Exits non-zero if any stage fails.';
+}
+
+function linterDepsDirFor(root = REPO_ROOT) {
+  return path.join(root, '.cache', 'obsidian-linter-deps');
 }
 
 function collectCjsFiles(root = REPO_ROOT) {
   return fsLib.walkFiles(root, { ext: 'cjs', skipDirs: SKIP_DIRS });
 }
 
-// opts: { root, runNode(args, {cwd}) => {status}, nodePath, log }
+// opts: { root, runNode(args, {cwd, env}) => {status}, nodePath, log,
+//         depsDir, ensureDeps(depsDir) => {status}, runNpm, env }
 function runCheck(opts = {}) {
   const root = opts.root || REPO_ROOT;
   const nodePath = opts.nodePath || process.execPath;
@@ -29,11 +39,36 @@ function runCheck(opts = {}) {
     cwd: runOpts.cwd || root,
     stdio: runOpts.stdio || 'inherit',
     timeout: runOpts.timeout || 600000,
+    env: runOpts.env,
   }));
   const failures = [];
 
+  const depsDir = opts.depsDir || linterDepsDirFor(root);
+  log('== linter deps (npm ci if needed) ==');
+  let depsRes;
+  try {
+    const ensureDeps = opts.ensureDeps || ((dir) => {
+      const { ensureLinterDeps } = require('./obsidian-linter/install-deps.cjs');
+      return ensureLinterDeps({
+        depsDir: dir,
+        srcDir: path.join(root, 'scripts', 'obsidian-linter'),
+        run: opts.runNpm,
+      });
+    });
+    depsRes = ensureDeps(depsDir);
+  } catch (err) {
+    depsRes = { status: 'fail', out: cliLib.errorText(err) };
+  }
+  if (!depsRes || depsRes.status === 'fail') {
+    failures.push('linter-deps');
+    log(`linter deps FAILED in ${depsDir}: ${(depsRes && depsRes.out) || 'install failed'}`);
+  } else {
+    log(`linter deps ${depsRes.status} in ${depsDir}`);
+  }
+  const testEnv = { ...(opts.env || process.env), OBSIDIAN_LINTER_DEPS: depsDir };
+
   log('== tests (node --test) ==');
-  const tests = runNode(['--test'], { cwd: root });
+  const tests = runNode(['--test'], { cwd: root, env: testEnv });
   if (!tests || tests.status !== 0) failures.push('tests');
 
   log('== pii-guard ==');
@@ -53,10 +88,10 @@ function runCheck(opts = {}) {
 
   if (failures.length) {
     log(`check FAILED: ${failures.join(', ')}`);
-    return { ok: false, failures, files };
+    return { ok: false, failures, files, depsDir, depsRes };
   }
   log('check: all stages passed');
-  return { ok: true, failures, files };
+  return { ok: true, failures, files, depsDir, depsRes };
 }
 
 function main(argv = process.argv.slice(2), opts = {}) {
@@ -80,4 +115,5 @@ if (require.main === module) {
 module.exports = {
   collectCjsFiles,
   runCheck,
+  linterDepsDirFor,
 };

@@ -77,7 +77,7 @@ Blank (whitespace-only) `OBSIDIAN_*` values count as unset.
 | `OBSIDIAN_JSON_PATH` | Path to Obsidian's `obsidian.json` (the open-vault registry); overrides the per-OS default read by setup and lint |
 | `OBSIDIAN_CLI` | Path to the Obsidian CLI binary; used only when that path exists, otherwise ignored |
 | `OBSIDIAN_EXE` | Path to the Obsidian app executable; used only when that path exists, otherwise ignored |
-| `OBSIDIAN_LINTER_DEPS` | Where the headless Linter dependencies live (outside every vault); defaults to the per-machine cache directory |
+| `OBSIDIAN_LINTER_DEPS` | Where the headless Linter dependencies live (outside every vault); defaults to the per-machine cache directory, or the gitignored repo-local `.cache/obsidian-linter-deps` installed by `mise run check` when present and current |
 | `OBSIDIAN_VAULT_TOOLS_CONFIG_FILE` | Hook-only: which tracked config file the agent hook reads |
 | `OBSIDIAN_VAULT_TOOLS_LOCAL_CONFIG_FILE` | Hook-only: which local config file the agent hook reads |
 | `OP_SERVICE_ACCOUNT_TOKEN` | Headless 1Password authentication where `op signin` is not used |

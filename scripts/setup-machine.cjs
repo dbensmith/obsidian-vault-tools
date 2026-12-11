@@ -143,25 +143,21 @@ function ensureGitHooksPath(opts = {}) {
 }
 
 // 1. Linter fallback deps ------------------------------------------------------------------------
+// The installer itself is shared with `mise run check`
+// (scripts/obsidian-linter/install-deps.cjs); setup always targets the
+// per-machine location (or the env override), never check's repo-local
+// `.cache` test install.
 function linterDeps(opts = {}) {
   const check = isCheck(opts);
-  const { run } = require('./obsidian-sync/common.cjs');
-  const src = path.join(__dirname, 'obsidian-linter');
-  const deps = require('./obsidian-linter/deps-dir.cjs');
-  const lock = fsLib.readText(path.join(src, 'package-lock.json'));
-  const lockHash = fsLib.sha256Hex(lock);
-  const stamp = path.join(deps, '.installed-lock-sha256');
-  if (lockHash !== null && fsLib.readText(stamp) === lockHash && fs.existsSync(path.join(deps, 'node_modules', 'moment'))) return step('Linter deps', 'ok', deps);
-  if (check) return step('Linter deps', 'drift', `not installed in ${deps}`);
-  if (lockHash === null) {
-    return step('Linter deps', 'fail', `could not read ${path.join(src, 'package-lock.json')}`);
+  const { ensureLinterDeps, depsInstalled, perMachineDepsDir } = require('./obsidian-linter/install-deps.cjs');
+  const deps = opts.depsDir || perMachineDepsDir(opts);
+  if (check) {
+    if (depsInstalled(deps)) return step('Linter deps', 'ok', deps);
+    return step('Linter deps', 'drift', `not installed in ${deps}`);
   }
-  fs.mkdirSync(deps, { recursive: true });
-  for (const f of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(src, f), path.join(deps, f));
-  const r = run('npm', ['ci', '--no-fund', '--no-audit', '--loglevel=error'], { cwd: deps, timeout: 300000 });
-  if (r.status !== 0) return step('Linter deps', 'fail', r.out.slice(0, 300));
-  fs.writeFileSync(stamp, lockHash);
-  return step('Linter deps', 'changed', deps);
+  const res = ensureLinterDeps({ ...opts, depsDir: deps });
+  if (res.status === 'fail') return step('Linter deps', 'fail', res.out || 'npm ci failed');
+  return step('Linter deps', res.status, deps);
 }
 
 // 2. Agent hooks (writers in scripts/hooks/writers.cjs; absolute paths,

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
@@ -67,15 +68,18 @@ test('obsidian-lint.cjs lintVaultViaCli launches app minimized when not running,
     };
   };
 
-  const vaultDir = path.resolve('C:\\TestVaults\\Notes');
+  // Platform-built vault path: the registered name is the path basename,
+  // which is only "Notes" when the separators are the host's (a Windows
+  // path string is one literal segment under POSIX basename).
+  const vaultDir = path.join(os.tmpdir(), 'ovt-test-vaults', 'Notes');
   const obsJson = {
     cli: true,
     vaults: { abc: { path: vaultDir, ts: 1, open: true } },
   };
 
   const res = obsLint.lintVaultViaCli(vaultDir, ['NoteA.md', 'NoteB.md'], {
-    cliPath: 'C:\\Fake\\Obsidian.com',
-    obsExe: 'C:\\Fake\\Obsidian.exe',
+    cliPath: path.join(os.tmpdir(), 'ovt-fake', 'Obsidian.com'),
+    obsExe: path.join(os.tmpdir(), 'ovt-fake', 'Obsidian.exe'),
     obsJson,
     check: true,
     diff: true,
@@ -142,20 +146,22 @@ test('obsidian-lint.cjs --hook works with OBSIDIAN_LINT_EXTRA_VAULTS for scratch
 });
 
 test('config resolveVaultDir uses --vault, OBSIDIAN_VAULT, then the configured vault containing the target/cwd', () => {
-  const notes = { folder: 'Notes', remoteVault: 'Notes', path: path.resolve('C:\\Users\\user\\Obsidian\\Notes') };
-  const work = { folder: 'Work', remoteVault: 'Work', path: path.resolve('C:\\Users\\user\\Obsidian\\Work') };
+  const root = path.join(os.tmpdir(), 'ovt-obsidian-lint-vaults');
+  const elsewhere = path.join(os.tmpdir(), 'ovt-elsewhere');
+  const notes = { folder: 'Notes', remoteVault: 'Notes', path: path.join(root, 'Notes') };
+  const work = { folder: 'Work', remoteVault: 'Work', path: path.join(root, 'Work') };
   const cfg = { vaults: [notes, work] };
 
   assert.equal(configLib.resolveVaultDir('Notes', cfg), notes.path);
   assert.equal(configLib.resolveVaultDir('work', cfg), work.path);
-  assert.equal(configLib.resolveVaultDir('C:\\Elsewhere\\Vault', cfg), path.resolve('C:\\Elsewhere\\Vault'));
-  assert.equal(configLib.resolveVaultDir(null, cfg, { env: { OBSIDIAN_VAULT: 'C:\\Env\\Vault' } }), path.resolve('C:\\Env\\Vault'));
+  assert.equal(configLib.resolveVaultDir(path.join(elsewhere, 'Vault'), cfg), path.join(elsewhere, 'Vault'));
+  assert.equal(configLib.resolveVaultDir(null, cfg, { env: { OBSIDIAN_VAULT: path.join(elsewhere, 'EnvVault') } }), path.join(elsewhere, 'EnvVault'));
   assert.equal(
-    configLib.resolveVaultDir(null, cfg, { env: {}, targetPath: path.join(notes.path, 'sub', 'a.md'), cwd: 'C:\\elsewhere' }),
+    configLib.resolveVaultDir(null, cfg, { env: {}, targetPath: path.join(notes.path, 'sub', 'a.md'), cwd: elsewhere }),
     notes.path
   );
   assert.equal(configLib.resolveVaultDir(null, cfg, { env: {}, cwd: path.join(work.path, 'sub') }), work.path);
-  assert.equal(configLib.resolveVaultDir(null, cfg, { env: {}, cwd: 'C:\\elsewhere' }), null);
+  assert.equal(configLib.resolveVaultDir(null, cfg, { env: {}, cwd: elsewhere }), null);
 });
 
 test('obsidian-lint.cjs strict parsing exits 2 on unknown flags', () => {

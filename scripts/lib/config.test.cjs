@@ -37,7 +37,7 @@ describe('config merge (tracked + local)', () => {
       const cfg = loadConfig({
         configFile: trackedFile,
         localConfigFile: path.join(tmp, 'sync.config.local.json'),
-        homedir: 'C:\\Users\\user',
+        homedir: path.join(tmp, 'home'),
         hostname: 'test-host',
       });
       assert.deepEqual(cfg.vaults, []);
@@ -60,13 +60,14 @@ describe('config merge (tracked + local)', () => {
           { folder: 'Work', remoteVault: 'Work', sync: { mode: 'pull-only' } },
         ],
       }), 'utf8');
-      const cfg = loadConfig({ configFile: trackedFile, localConfigFile: localFile, homedir: 'C:\\Users\\user', hostname: 'my-host' });
+      const fakeHome = path.join(tmp, 'home');
+      const cfg = loadConfig({ configFile: trackedFile, localConfigFile: localFile, homedir: fakeHome, hostname: 'my-host' });
       assert.equal(cfg.localConfigPresent, true);
       assert.equal(cfg.deviceName, 'my-host (headless)');
-      assert.equal(cfg.rootPath, path.resolve('C:\\Users\\user\\Obsidian'));
+      assert.equal(cfg.rootPath, path.join(fakeHome, 'Obsidian'));
       assert.deepEqual(cfg.vaults.map((v) => v.path), [
-        path.resolve('C:\\Users\\user\\Obsidian\\Notes'),
-        path.resolve('C:\\Users\\user\\Obsidian\\Work'),
+        path.join(fakeHome, 'Obsidian', 'Notes'),
+        path.join(fakeHome, 'Obsidian', 'Work'),
       ]);
       assert.equal(cfg.vaults[0].sync.mode, 'bidirectional');
       assert.equal(cfg.vaults[1].sync.mode, 'pull-only');
@@ -87,24 +88,27 @@ describe('config merge (tracked + local)', () => {
 
 describe('~ expansion and root resolution', () => {
   it('expands a leading ~ with the home directory', () => {
-    assert.equal(expandHome('~', { homedir: 'C:\\Users\\user' }), 'C:\\Users\\user');
-    assert.equal(expandHome('~/Obsidian', { homedir: 'C:\\Users\\user' }), path.join('C:\\Users\\user', 'Obsidian'));
+    const fakeHome = path.join(os.tmpdir(), 'ovt-expand-home');
+    assert.equal(expandHome('~', { homedir: fakeHome }), fakeHome);
+    assert.equal(expandHome('~/Obsidian', { homedir: fakeHome }), path.join(fakeHome, 'Obsidian'));
     assert.equal(expandHome('~\\Obsidian', { homedir: '/home/user' }), path.join('/home/user', 'Obsidian'));
-    assert.equal(expandHome('/elsewhere', { homedir: 'C:\\Users\\user' }), '/elsewhere');
+    assert.equal(expandHome('/elsewhere', { homedir: fakeHome }), '/elsewhere');
   });
 
   it('resolves relative roots against the repo root and defaults to ~/Obsidian', () => {
+    const repoRoot = path.join(os.tmpdir(), 'ovt-repo-root');
+    const fakeHome = path.join(os.tmpdir(), 'ovt-home-user');
     assert.equal(
-      resolveRootPath('vaults', { repoRoot: 'C:\\repo', homedir: 'C:\\Users\\user' }),
-      path.resolve('C:\\repo\\vaults')
+      resolveRootPath('vaults', { repoRoot, homedir: fakeHome }),
+      path.join(repoRoot, 'vaults')
     );
     assert.equal(
-      resolveRootPath(undefined, { repoRoot: 'C:\\repo', homedir: 'C:\\Users\\user' }),
-      path.resolve('C:\\Users\\user\\Obsidian')
+      resolveRootPath(undefined, { repoRoot, homedir: fakeHome }),
+      path.join(fakeHome, 'Obsidian')
     );
     assert.equal(
-      resolveRootPath('~/Obsidian', { repoRoot: 'C:\\repo', homedir: 'C:\\Users\\user' }),
-      path.resolve('C:\\Users\\user\\Obsidian')
+      resolveRootPath('~/Obsidian', { repoRoot, homedir: fakeHome }),
+      path.join(fakeHome, 'Obsidian')
     );
   });
 });

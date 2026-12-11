@@ -3,7 +3,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { collectCjsFiles, runCheck } = require('./check.cjs');
+const { collectCjsFiles, runCheck, linterDepsDirFor } = require('./check.cjs');
 const { toPosixPath } = require('./lib/config.cjs');
 const { tmpDir, cleanupDir } = require('./lib/test-helpers.cjs');
 
@@ -30,25 +30,49 @@ describe('collectCjsFiles', () => {
 });
 
 describe('runCheck', () => {
-  it('runs tests, pii-guard, then node --check on every file (fake runner)', () => {
+  it('installs linter deps first, runs tests with OBSIDIAN_LINTER_DEPS, then pii-guard and node --check (fake runners)', () => {
     const t = tmpTree();
     try {
       const calls = [];
+      const ensured = [];
       const res = runCheck({
         root: t.dir,
         log: () => {},
-        runNode: (args) => { calls.push([...args]); return { status: 0 }; },
+        env: { PATH: '/bin' },
+        ensureDeps: (dir) => { ensured.push(dir); return { status: 'changed' }; },
+        runNode: (args, opts) => { calls.push({ args: [...args], opts }); return { status: 0 }; },
       });
       assert.equal(res.ok, true);
-      assert.deepEqual(calls[0], ['--test']);
-      assert.ok(String(calls[1][0]).endsWith(path.join('scripts', 'pii-guard.cjs')));
-      const checks = calls.slice(2);
+      const expectedDeps = linterDepsDirFor(t.dir);
+      assert.deepEqual(ensured, [expectedDeps]);
+      assert.equal(res.depsDir, expectedDeps);
+      assert.deepEqual(calls[0].args, ['--test']);
+      assert.equal(calls[0].opts.env.OBSIDIAN_LINTER_DEPS, expectedDeps);
+      assert.equal(calls[0].opts.env.PATH, '/bin', 'base env is preserved for the test stage');
+      assert.ok(String(calls[1].args[0]).endsWith(path.join('scripts', 'pii-guard.cjs')));
+      const checks = calls.slice(2).map((c) => c.args);
       assert.equal(checks.length, 3);
       assert.ok(checks.every((c) => c[0] === '--check'));
       assert.deepEqual(
         checks.map((c) => toPosixPath(path.relative(t.dir, c[1]))),
         ['scripts/a.cjs', 'scripts/a.test.cjs', 'scripts/lib/b.cjs'],
       );
+    } finally { t.cleanup(); }
+  });
+
+  it('reports a linter-deps failure and still runs every other stage', () => {
+    const t = tmpTree();
+    try {
+      const calls = [];
+      const res = runCheck({
+        root: t.dir,
+        log: () => {},
+        ensureDeps: () => ({ status: 'fail', out: 'npm ci boom' }),
+        runNode: (args) => { calls.push([...args]); return { status: 0 }; },
+      });
+      assert.equal(res.ok, false);
+      assert.ok(res.failures.includes('linter-deps'));
+      assert.equal(calls.length, 5, 'tests + pii-guard + 3 syntax checks all ran');
     } finally { t.cleanup(); }
   });
 
@@ -59,6 +83,7 @@ describe('runCheck', () => {
       const res = runCheck({
         root: t.dir,
         log: () => {},
+        ensureDeps: () => ({ status: 'ok' }),
         runNode: (args) => {
           calls.push([...args]);
           if (args[0] === '--test') return { status: 1 };

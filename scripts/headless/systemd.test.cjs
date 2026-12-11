@@ -338,7 +338,22 @@ describe('setup-machine headless timer integration', () => {
     const home = tmpDir('systemd-roles-');
     try {
       const setupMachine = require('../setup-machine.cjs');
-      const vaultPath = path.resolve('C:\\Users\\user\\Obsidian\\Notes');
+      // Platform-built vault path under the fake home: the configured
+      // vault path must string-match [vaultPath] (the open-vault list) on
+      // the host, or setup thinks the vault is closed and tries to open
+      // it for real (xdg-open on Linux).
+      const vaultPath = path.join(home, 'Obsidian', 'Notes');
+      const fakeCliPath = path.join(home, 'Fake', 'Obsidian.com');
+      // Fake Obsidian CLI transport: readiness probes and Sync-status
+      // probes get their distinct canned answers; anything else succeeds.
+      const fakeCliRun = (connected) => (cmd, args = []) => {
+        if (!String(cmd).includes('Obsidian')) return { status: 0, out: 'ok' };
+        const joined = args.join(' ');
+        if (joined.includes('metadataCache.initialized')) {
+          return { status: 0, out: '=> {"init":true,"syncInit":true}' };
+        }
+        return { status: 0, out: `=> {"connected":${connected},"vaultName":"Notes"}` };
+      };
       const vault = {
         folder: 'Notes',
         remoteVault: 'Notes',
@@ -354,7 +369,7 @@ describe('setup-machine headless timer integration', () => {
       const { path: _p, ...vaultEntry } = vault;
       const configFile = path.join(home, 'sync.config.json');
       fs.writeFileSync(configFile, JSON.stringify({
-        root: path.resolve('C:\\Users\\user\\Obsidian'),
+        root: path.join(home, 'Obsidian'),
         deviceName: 'test-host',
         vaults: [vaultEntry],
       }), 'utf8');
@@ -366,21 +381,22 @@ describe('setup-machine headless timer integration', () => {
         skipPluginDeploy: true,
         isRunning: () => true,
         skipWin32Minimize: true,
+        // Injected opener guard: setup must take the vault opener from
+        // opts in tests; no test may launch a real program (xdg-open).
+        openVault: () => ({ status: 0, out: '' }),
+        cliPath: fakeCliPath,
       };
       const unitsDir = () => path.join(home, '.config', 'systemd', 'user');
 
       // Desktop first: no timer units may appear.
       const desktopCommon = {
         obLinked: () => false,
-        run: (cmd) => (cmd.includes('Obsidian')
-          ? { status: 0, out: '=> {"connected":true,"vaultName":"Notes"}' }
-          : { status: 0, out: 'ok' }),
+        run: fakeCliRun(true),
       };
       await setupMachine.desktopSync(desktopCommon, [vaultPath], {
         ...fastOpts,
         ...cfgFiles,
         check: false,
-        cliPath: 'C:\\Fake\\Obsidian.com',
         obsJson: { cli: true, vaults: { id1: { path: vaultPath, open: true } } },
         systemdRunning: true,
         homedir: home,
@@ -396,7 +412,7 @@ describe('setup-machine headless timer integration', () => {
       const headlessCommon = {
         obAccountCheck: () => ({ result: 'ok', out: '"Notes"' }),
         obLinked: () => true,
-        run: (cmd) => (cmd.includes('Obsidian') ? { status: 0, out: '=> {"connected":false,"vaultName":""}' } : { status: 0, out: 'ok' }),
+        run: fakeCliRun(false),
       };
       await setupMachine.headlessSync(headlessCommon, [vaultPath], {
         ...fastOpts,

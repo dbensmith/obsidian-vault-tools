@@ -3,6 +3,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
@@ -129,12 +130,16 @@ describe('hook vault loading (lib/config loadHookVaultPaths)', () => {
 });
 
 describe('agent-hook fast path', () => {
+  const outsideRoot = path.join(os.tmpdir(), 'ovt-agent-hook-outside');
+  const outsideVault = path.join(os.tmpdir(), 'ovt-agent-hook-vaults', 'Notes');
+  const outsideNote = path.join(outsideRoot, 'Note.md');
+
   it('exits 0 without loading the linter when the note is outside every vault', async () => {
     const loader = explodingRunner();
-    const vault = path.resolve('C:\\Users\\user\\Obsidian\\Notes');
+    const vault = outsideVault;
     const res = await agentHook.runHook({
       harness: 'claude', event: 'post-edit',
-      payload: { tool_input: { file_path: 'C:\\elsewhere\\Note.md' }, cwd: 'C:\\elsewhere' },
+      payload: { tool_input: { file_path: outsideNote }, cwd: outsideRoot },
     }, {
       vaultPaths: [vault],
       runLint: loader.runLint,
@@ -164,9 +169,9 @@ describe('agent-hook fast path', () => {
     const loader = explodingRunner();
     const res = await agentHook.runHook({
       harness: 'agy', event: 'stop',
-      payload: { cwd: 'C:\\elsewhere', workspacePaths: ['C:\\elsewhere'] },
+      payload: { cwd: outsideRoot, workspacePaths: [outsideRoot] },
     }, {
-      vaultPaths: [path.resolve('C:\\Users\\user\\Obsidian\\Notes')],
+      vaultPaths: [outsideVault],
       runLint: loader.runLint,
     });
     assert.equal(res.exitCode, 0);
@@ -177,9 +182,9 @@ describe('agent-hook fast path', () => {
   it('exits 0 with no file path on post-edit', async () => {
     const loader = explodingRunner();
     const res = await agentHook.runHook({
-      harness: 'claude', event: 'post-edit', payload: { cwd: 'C:\\vault' },
+      harness: 'claude', event: 'post-edit', payload: { cwd: outsideVault },
     }, {
-      vaultPaths: ['C:\\vault'],
+      vaultPaths: [outsideVault],
       runLint: loader.runLint,
     });
     assert.equal(res.exitCode, 0);
@@ -188,8 +193,13 @@ describe('agent-hook fast path', () => {
 });
 
 describe('agent-hook output contracts (injected runner)', () => {
-  const vault = 'C:\\vault';
-  const note = 'C:\\vault\\Note.md';
+  // Platform-built absolute paths: runHook resolves payload paths with the
+  // host path module, so hard-coded Windows paths would collapse into a
+  // single relative segment on POSIX and group incorrectly.
+  const vaultRoot = path.join(os.tmpdir(), 'ovt-agent-hook-groups');
+  const vault = path.join(vaultRoot, 'vault');
+  const otherVault = path.join(vaultRoot, 'other');
+  const note = path.join(vault, 'Note.md');
 
   it('Claude post-edit: lint failure prints the reason to stderr and exits 2', async () => {
     const res = await agentHook.runHook({
@@ -281,17 +291,19 @@ describe('agent-hook output contracts (injected runner)', () => {
 
   it('groups files by vault and skips files outside every vault', async () => {
     const calls = [];
+    const two = path.join(otherVault, 'Two.md');
+    const three = path.join(vault, 'Three.md');
     const res = await agentHook.runHook({
       harness: 'opencode', event: 'post-edit',
-      payload: { filePaths: [note, 'C:\\other\\Two.md', 'C:\\vault\\Three.md'], cwd: vault },
+      payload: { filePaths: [note, two, three], cwd: vault },
     }, {
-      vaultPaths: [vault, 'C:\\other'],
+      vaultPaths: [vault, otherVault],
       runLint: async (arg) => { calls.push(arg); return { status: 0, stdout: '', stderr: '' }; },
     });
     assert.equal(res.exitCode, 0);
     assert.equal(calls.length, 2);
-    assert.deepEqual(calls[0].filePaths, [path.resolve('C:\\vault\\Note.md'), path.resolve('C:\\vault\\Three.md')]);
-    assert.deepEqual(calls[1].filePaths, [path.resolve('C:\\other\\Two.md')]);
+    assert.deepEqual(calls[0].filePaths, [note, three]);
+    assert.deepEqual(calls[1].filePaths, [two]);
   });
 });
 

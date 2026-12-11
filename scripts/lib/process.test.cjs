@@ -123,14 +123,33 @@ describe('which', () => {
   });
 
   it('falls back to ~/.local/bin/mise.exe for mise itself when PATH has none', () => {
-    const dir = tmpDir('which-mise-');
-    try {
-      const miseExe = path.join(dir, '.local', 'bin', 'mise.exe');
-      fs.mkdirSync(path.dirname(miseExe), { recursive: true });
-      fs.writeFileSync(miseExe, '');
-      const got = which('mise', { platform: 'win32', env: { PATH: '' }, homedir: dir });
-      assert.equal(got, miseExe);
-    } finally { cleanupDir(dir); }
+    // Injected win32 platform + fake existsSync: the candidate is built
+    // with path.win32 regardless of the host filesystem, so this runs the
+    // same on POSIX hosts (a real mise.exe file under a POSIX tmpdir
+    // could never match the win32-joined candidate there).
+    const home = 'C:\\Users\\user';
+    const miseExe = path.win32.join(home, '.local', 'bin', 'mise.exe');
+    const got = which('mise', {
+      platform: 'win32',
+      env: { PATH: '' },
+      homedir: home,
+      existsSync: (p) => p === miseExe,
+      misePath: null,
+    });
+    assert.equal(got, miseExe);
+  });
+
+  it('falls back to ~/.local/bin/mise for mise itself on POSIX when PATH has none', () => {
+    const home = '/home/user';
+    const miseBin = path.posix.join(home, '.local', 'bin', 'mise');
+    const got = which('mise', {
+      platform: 'linux',
+      env: { PATH: '' },
+      homedir: home,
+      existsSync: (p) => p === miseBin,
+      misePath: null,
+    });
+    assert.equal(got, miseBin);
   });
 
   it('falls back to `mise which <tool>` via the located mise binary', () => {

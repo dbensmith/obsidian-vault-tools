@@ -1,4 +1,5 @@
 node_modules/
+.cache/
 *.local.json
 config/pii-guard.local.txt
 *.env.tpl
