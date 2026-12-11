@@ -7,6 +7,14 @@ Upstream: https://github.com/platers/obsidian-linter.
 - The `obsidian-linter` plugin, only if the vault lacks it (latest upstream release; never overwritten).
 - The rules in `rules/obsidian-linter/data.json` as the vault's plugin `data.json`. Setup enforces this canonical copy on every run, unless that run uses `--no-sync`.
 
+## Ignored files
+
+The canonical rules skip these files in every vault:
+
+- `index.md` files.
+- The folder `templates/` at the vault root. A template must not get `created` and `updated` values, because each new note from the template copies them.
+- The Evernote migration template `scripts/evernote_migration/template.md`.
+
 ## What you must do
 
 Nothing per device. The plugin and its rules reach desktop and mobile through Obsidian Sync.
