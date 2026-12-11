@@ -610,7 +610,9 @@
   "textAreaSettingsConvertedToListItemSettings": true,
   "defaultArrayStyleMovedToCommonStyles": true,
   "additionalFileExtensions": [],
-  "foldersToIgnore": [],
+  "foldersToIgnore": [
+    "templates"
+  ],
   "filesToIgnore": [
     {
       "label": "index.md",
