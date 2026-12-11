@@ -51,6 +51,10 @@ Never store secrets in this file. The loader drops any `secrets` block and any p
 
 Tracked settings for plugins other than the Linter. Setup seeds each file as the vault's plugin `data.json` only when the vault has none yet; it never overwrites existing settings. Present today: `fix-require-modules.json`, `obsidian-custom-attachment-location.json`, `advanced-rename-and-delete-handler.json`. The Linter is excluded here; its `data.json` always comes from `rules/obsidian-linter/data.json`.
 
+## `config/framework.config.example.json`
+
+An example of the per-vault framework config. To use it, copy it to `scripts/framework.config.json` in a vault and change it for that vault. The config lives in the vault, not in this repository, so Obsidian Sync carries it to every machine. See [Documentation framework checks](framework.md) for the keys.
+
 ## `config/secrets.env.tpl` (gitignored)
 
 One `NAME=value` line per secret, with the 1Password vault and item name in a comment above the line (for audit). Values are `op://` references, never secret values; see `config/secrets.env.tpl.example`.

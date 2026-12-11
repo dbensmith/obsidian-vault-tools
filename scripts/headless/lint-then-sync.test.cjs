@@ -428,3 +428,75 @@ describe('lint-then-sync run', () => {
     }
   });
 });
+
+describe('lint-then-sync framework report (warn-only)', () => {
+  const okLint = () => ({ status: 0, out: '', errors: [], changed: [] });
+  const writeFrameworkConfig = (vaultPath, value) => {
+    fs.mkdirSync(path.join(vaultPath, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(vaultPath, 'scripts', 'framework.config.json'),
+      typeof value === 'string' ? value : JSON.stringify(value));
+  };
+  const config = {
+    version: 1,
+    statuses: ['unproven', 'proven'],
+    folders: { reference: { statuses: ['unproven', 'proven'] } },
+  };
+
+  it('logs findings for changed notes and still syncs (exit 0)', async () => {
+    const root = tmpDir('lts-framework-');
+    try {
+      const vault = makeVault(root);
+      writeFrameworkConfig(vault.path, config);
+      writeNote(vault.path, 'reference/Good.md', '---\nstatus: proven\n---\n# Good\n');
+      writeNote(vault.path, 'reference/NoStatus.md', '---\ntitle: x\n---\n# No status\n');
+      const ob = fakeOb();
+      const logs = collector();
+      const res = await runLintThenSync({
+        cfg: { vaults: [vault] }, stateDir: path.join(root, 'state'), now: () => T0, lint: okLint, run: ob.run, ...logs,
+      });
+      assert.equal(res.exitCode, 0);
+      assert.deepEqual(res.results[0].framework, { checked: 2, errors: 1, warnings: 0 });
+      assert.match(logs.text(), /\[Notes\] reference\/NoStatus\.md: error \[status\]/);
+      assert.match(logs.text(), /\[Notes\] framework: 2 note\(s\) checked, 1 error\(s\)/);
+      assert.equal(ob.calls.length, 1, 'sync still runs');
+    } finally {
+      cleanupDir(root);
+    }
+  });
+
+  it('an invalid framework config is logged and never holds back the sync', async () => {
+    const root = tmpDir('lts-framework-bad-');
+    try {
+      const vault = makeVault(root);
+      writeFrameworkConfig(vault.path, '{ not json');
+      writeNote(vault.path, 'reference/Note.md', '# Note\n');
+      const ob = fakeOb();
+      const logs = collector();
+      const res = await runLintThenSync({
+        cfg: { vaults: [vault] }, stateDir: path.join(root, 'state'), now: () => T0, lint: okLint, run: ob.run, ...logs,
+      });
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.results[0].framework, undefined);
+      assert.match(logs.text(), /framework check skipped: Cannot parse JSON in scripts\/framework\.config\.json/);
+      assert.equal(ob.calls.length, 1);
+    } finally {
+      cleanupDir(root);
+    }
+  });
+
+  it('a vault without a framework config adds no framework output', async () => {
+    const root = tmpDir('lts-framework-none-');
+    try {
+      const vault = makeVault(root);
+      writeNote(vault.path, 'reference/Note.md', '# Note\n');
+      const logs = collector();
+      const res = await runLintThenSync({
+        cfg: { vaults: [vault] }, stateDir: path.join(root, 'state'), now: () => T0, lint: okLint, run: fakeOb().run, ...logs,
+      });
+      assert.equal(res.results[0].framework, undefined);
+      assert.doesNotMatch(logs.text(), /framework:|framework check|\[status\]/);
+    } finally {
+      cleanupDir(root);
+    }
+  });
+});

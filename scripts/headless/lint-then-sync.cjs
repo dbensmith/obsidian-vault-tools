@@ -9,8 +9,11 @@
 //   2. lints notes changed since the last successful run with the headless
 //      linter (scripts/obsidian-linter/lint.cjs: the vault's own plugin code
 //      and data.json, so results match the desktop app),
-//   3. runs one-shot `ob sync --path <vault>` (never --continuous),
-//   4. on success records the run's timestamp in the state file.
+//   3. checks the same notes against the vault's framework config, when it
+//      has one (scripts/framework.config.json; report only: findings are
+//      logged and never hold back the sync),
+//   4. runs one-shot `ob sync --path <vault>` (never --continuous),
+//   5. on success records the run's timestamp in the state file.
 //
 // A note that cannot be linted is logged with its vault-relative path and the
 // run continues: sync is never held back for it. The process exits non-zero
@@ -22,7 +25,8 @@
 // --dry-run lints in --check mode only: no sync, no state update.
 //
 // Everything external is injectable for tests: config, state dir, clock
-// (`now`), the `ob` runner (`run`), the linter (`lint`), logging, and the
+// (`now`), the `ob` runner (`run`), the linter (`lint`), the framework
+// checker (`framework`), logging, and the
 // process-liveness probe for locks. Tests must use temp dirs and fakes.
 
 const fs = require('node:fs');
@@ -36,6 +40,8 @@ const fsLib = require('../lib/fs.cjs');
 const processLib = require('../lib/process.cjs');
 const { collectVaultMd, filterFilesModifiedAfter, toVaultRel } = require('../lib/vault-files.cjs');
 const { normalizeLintError, normalizeLintResult } = require('../lib/lint-result.cjs');
+const frameworkConfig = require('../framework/config.cjs');
+const frameworkCheck = require('../framework/check.cjs');
 
 const DEFAULT_STATE_FILENAME = 'lint-then-sync-state.json';
 const DEFAULT_LINT_SCRIPT = configLib.LINTER_HEADLESS_SCRIPT;
@@ -282,6 +288,14 @@ async function defaultLintVault(request = {}) {
 // ---------------------------------------------------------------------------
 // One-shot `ob sync` (never --continuous)
 // ---------------------------------------------------------------------------
+// Default framework pass: null when the vault has no framework config,
+// else the checkFiles result for the changed notes. An invalid config throws.
+function defaultFrameworkVault({ vaultPath, files } = {}) {
+  const config = frameworkConfig.loadFrameworkConfig(vaultPath);
+  if (!config) return null;
+  return frameworkCheck.checkFiles(vaultPath, files, config);
+}
+
 async function runObSync(vault, opts = {}) {
   const args = ['sync', '--path', vault.path];
   const runner = opts.run || common.run;
@@ -401,6 +415,24 @@ async function processVault(vault, ctx) {
       }
     }
 
+    // Framework report (v1 is warn-only): findings and config errors are
+    // logged; the sync below always runs.
+    if (files.length > 0) {
+      let fw = null;
+      try {
+        fw = await ctx.framework({ vault, vaultPath: vault.path, files });
+      } catch (err) {
+        log.warn(`lint-then-sync: ${label} framework check skipped: ${redactSyncOutput(cliLib.errorText(err), ctx)}`);
+      }
+      if (fw) {
+        result.framework = frameworkCheck.summarize(fw);
+        const lines = frameworkCheck.formatResult(fw).split('\n');
+        const summaryLine = lines.pop();
+        for (const line of lines) log.warn(`lint-then-sync: ${label} ${line}`);
+        log.log(`lint-then-sync: ${label} ${summaryLine}`);
+      }
+    }
+
     if (ctx.dryRun) {
       result.status = 'dry-run';
       log.log(`lint-then-sync: ${label} dry-run: lint check only, no sync, state unchanged`);
@@ -471,6 +503,7 @@ async function runLintThenSync(opts = {}) {
     logger: cliLib.createLogger(opts),
     now: typeof opts.now === 'function' ? opts.now : () => Date.now(),
     lint: opts.lint || defaultLintVault,
+    framework: opts.framework || defaultFrameworkVault,
     dryRun: Boolean(opts.dryRun),
     run: opts.run,
     syncTimeout: opts.syncTimeout,

@@ -20,6 +20,7 @@
 - [Commands](reference/commands.md): every `mise run` task, what it reads, and what it writes.
 - [Configuration](reference/configuration.md): every key in the sync, plugin, and secret files.
 - [Agent hooks](reference/agent-hooks.md): file written, events, and no-op behaviour per harness.
+- [Documentation framework checks](reference/framework.md): the per-vault note lifecycle config, its checks, and where they run.
 - [1Password calls](reference/1password-calls.md): the one-process-per-batch rule and which tasks call `op`.
 - [Renovate and CI](reference/renovate-and-ci.md): update automation, CI jobs, and the branch ruleset.
 

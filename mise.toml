@@ -52,6 +52,16 @@ run = "node {{ config_root }}/scripts/obsidian-plugins/rules-sync.cjs"
 description = "Check every configured vault's Linter rules against the canonical copy without changing anything"
 run = "node {{ config_root }}/scripts/obsidian-plugins/rules-sync.cjs --check"
 
+[tasks."framework:check"]
+description = "Check notes against the vault's framework config (scripts/framework.config.json in the vault); exit 1 on errors. Extra args: note paths relative to your current directory, --vault <dir|name>, --all, --json"
+dir = "{{ cwd }}"
+run = "node {{ config_root }}/scripts/framework/framework.cjs"
+
+[tasks."framework:report"]
+description = "Full framework audit of a vault: print every finding, exit 0 even with errors. Extra args: --vault <dir|name>, --all, --json"
+dir = "{{ cwd }}"
+run = "node {{ config_root }}/scripts/framework/framework.cjs --report"
+
 [tasks.test]
 description = "Run every *.test.cjs test in this repo"
 run = "node --test"

@@ -17,4 +17,5 @@ Consequences:
 
 - A hook must be cheap when nothing is in scope: outside a configured vault, or for a non-Markdown path, it exits at once and spawns nothing.
 - Inside a configured vault, a post-write lint runs immediately, and a stop-time sweep lints the vault's changed notes, catching anything the write hook missed.
+- The framework check runs in the hook process after the Linter. It does not start a process. A vault without `scripts/framework.config.json` costs one file-existence check. The config is JSON data, so a hook never runs code from a vault. An invalid config is reported and never blocks, because a broken vault config is the same as a broken hook for the agent.
 - A broken hook must never break an agent turn. Claude Code surfaces unlintable notes after a write; agy and OpenCode swallow hook failures. `setup:check` proves each installed hook twice (post-edit and stop), each time on a scratch note in its own temporary vault; OpenCode's run loads the generated plugin file itself, so a broken generated plugin fails that check too — as a `FAILED` step, not drift.

@@ -413,3 +413,111 @@ describe('agent-hook CLI end-to-end (fake linter plugin)', () => {
     } finally { cleanupDir(outside); }
   });
 });
+
+describe('agent-hook framework pass (post-edit)', () => {
+  const okLint = async () => ({ status: 0, stdout: '', stderr: '' });
+  const frameworkCfg = (enforce) => ({
+    version: 1,
+    enforce,
+    statuses: ['unproven', 'proven'],
+    folders: { reference: { statuses: ['unproven', 'proven'] } },
+    rules: [{ when: { status: 'proven' }, requireFields: ['last_verified'] }],
+  });
+  const setup = (enforce) => {
+    const vault = tmpDir('agent-hook-framework-');
+    if (enforce) {
+      fs.mkdirSync(path.join(vault, 'scripts'), { recursive: true });
+      fs.writeFileSync(path.join(vault, 'scripts', 'framework.config.json'), JSON.stringify(frameworkCfg(enforce)));
+    }
+    const note = path.join(vault, 'reference', 'Note.md');
+    fs.mkdirSync(path.dirname(note), { recursive: true });
+    fs.writeFileSync(note, '---\ntitle: Note\nstatus: proven\n---\n# Note\n');
+    return { vault, note };
+  };
+  const hook = (harness, vault, note, extra = {}) => agentHook.runHook({
+    harness, event: 'post-edit',
+    payload: {
+      opencode: { filePaths: [note], cwd: vault },
+      agy: { toolCall: { name: 'write_file', args: { Path: note } }, cwd: vault },
+      claude: { tool_input: { file_path: note }, cwd: vault },
+    }[harness],
+  }, { vaultPaths: [vault], runLint: okLint, ...extra });
+
+  it('a vault without a framework config adds nothing', async () => {
+    const { vault, note } = setup(null);
+    try {
+      const res = await hook('claude', vault, note);
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.stderr, '');
+    } finally { cleanupDir(vault); }
+  });
+
+  it('report mode prints findings to stderr and never blocks', async () => {
+    const { vault, note } = setup('report');
+    try {
+      const res = await hook('claude', vault, note);
+      assert.equal(res.exitCode, 0);
+      assert.match(res.stderr, /reference\/Note\.md: error \[required-field\] last_verified is required/);
+    } finally { cleanupDir(vault); }
+  });
+
+  it('block mode exits 2 for Claude and opencode (exit code only); agy never blocks', async () => {
+    const { vault, note } = setup('block');
+    try {
+      const claude = await hook('claude', vault, note);
+      assert.equal(claude.exitCode, 2);
+      assert.match(claude.stderr, /\[required-field\]/);
+      const agy = await hook('agy', vault, note);
+      assert.equal(agy.exitCode, 0);
+      assert.equal(agy.stdout, '{}\n');
+      assert.match(agy.stderr, /\[required-field\]/);
+      const opencode = await hook('opencode', vault, note);
+      assert.equal(opencode.exitCode, 2);
+      assert.equal(opencode.stderr, '');
+    } finally { cleanupDir(vault); }
+  });
+
+  it('block mode passes a note that follows the rules', async () => {
+    const { vault, note } = setup('block');
+    try {
+      fs.writeFileSync(note, '---\ntitle: Note\nstatus: proven\nlast_verified: 2026-01-01\n---\n# Note\n');
+      const res = await hook('claude', vault, note);
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.stderr, '');
+    } finally { cleanupDir(vault); }
+  });
+
+  it('an invalid framework config is reported and never blocks', async () => {
+    const { vault, note } = setup('block');
+    try {
+      fs.writeFileSync(path.join(vault, 'scripts', 'framework.config.json'), '{"version": 1, "enforce": "block", "statusez": []}');
+      const res = await hook('claude', vault, note);
+      assert.equal(res.exitCode, 0);
+      assert.match(res.stderr, /^framework: .*unknown key "statusez"/m);
+    } finally { cleanupDir(vault); }
+  });
+
+  it('a throwing framework runner never blocks', async () => {
+    const { vault, note } = setup('block');
+    try {
+      const res = await hook('claude', vault, note, { runFramework: () => { throw new Error('engine broke'); } });
+      assert.equal(res.exitCode, 0);
+      assert.match(res.stderr, /framework: engine broke/);
+    } finally { cleanupDir(vault); }
+  });
+
+  it('is not run on Stop or on the fast path', async () => {
+    let calls = 0;
+    const runFramework = () => { calls++; throw new Error('framework must not run'); };
+    const { vault, note } = setup('block');
+    try {
+      await agentHook.runHook({ harness: 'claude', event: 'stop', payload: { cwd: vault } },
+        { vaultPaths: [vault], runLint: okLint, runFramework });
+      await agentHook.runHook({ harness: 'claude', event: 'post-edit', payload: { tool_input: { file_path: path.join(vault, 'x.png') }, cwd: vault } },
+        { vaultPaths: [vault], runLint: okLint, runFramework });
+      await agentHook.runHook({ harness: 'claude', event: 'post-edit', payload: { tool_input: { file_path: note }, cwd: vault } },
+        { vaultPaths: [path.join(vault, 'elsewhere')], runLint: okLint, runFramework });
+      assert.equal(calls, 0);
+    } finally { cleanupDir(vault); }
+  });
+});
