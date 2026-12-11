@@ -13,4 +13,4 @@ A vault entry names a local folder and the remote vault it syncs with.
    - Headless: setup links the vault, downloads first in pull-only mode, then applies the configured sync mode.
 6. Run `mise run setup:check` and confirm there is no drift for the new vault.
 
-Optional per-vault sync overrides go in the entry's `sync` object (same keys as `defaults` in `config/sync.config.json`; see [Configuration](../reference/configuration.md)). Keep `community-plugin` and `community-plugin-data` in the effective `configs` list, or setup reports drift, because plugins and Linter rules reach mobile through Sync.
+Optional per-vault sync overrides go in the entry's `sync` object (same keys as `defaults` in `config/sync.config.json`; see [Configuration](../reference/configuration.md)). Keep `community-plugin` and `community-plugin-data` in the effective `configs` list, because plugins and Linter rules reach mobile through Sync: `setup:check` reports drift when this repository config's effective list omits either one (both roles), and applying headless sync settings re-adds them, but desktop setup never repairs synced configs, so the configured list itself must be correct.

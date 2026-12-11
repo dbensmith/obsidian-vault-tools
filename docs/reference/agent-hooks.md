@@ -1,6 +1,6 @@
 # Agent hooks
 
-Setup installs user-level hooks for each detected harness. All three call the same repository hook with absolute Node and script paths, so they work from any shell. On a write inside a configured vault, the hook lints the note. At turn end it sweeps the vault's changed notes.
+Setup installs user-level hooks for each detected harness. All three call the same repository hook with absolute Node and script paths, so they work from any shell. On a write inside a configured vault, the hook lints the note. At turn end it sweeps the vault's changed notes — meaning notes listed by `git status` (porcelain) when the vault contains a `.git` directory, otherwise Markdown files modified within the last 120 seconds.
 
 | Harness | File written | Events |
 | --- | --- | --- |
@@ -13,6 +13,6 @@ Behaviour common to all harnesses:
 - Outside a configured vault, or for a non-Markdown path, the hook is a no-op: it exits quickly and spawns nothing.
 - Claude Code and agy JSON files keep all your other settings and hooks; setup replaces only its own entries and writes back only on change.
 - Outcomes differ by harness contract: Claude Code reports an unlintable note on stderr and exits 2 after a write (the agent sees it), while stop never blocks; agy always prints `{}` and exits 0, with failures on stderr; the OpenCode plugin passes only the exit code and swallows failures.
-- `setup:check` verifies each installed hook on a scratch note in a temporary vault (outside this repository, deleted after), so a broken hook path shows as drift before it breaks a real edit.
+- `setup:check` verifies each installed hook twice — once for the post-edit event and once for stop — each time on a scratch note in its own temporary vault (outside this repository, deleted after). OpenCode's run loads and calls the generated plugin file itself, so a broken generated plugin fails too. A failed scratch run is a `FAILED` step (exit 2), not drift, and shows up before a real edit breaks.
 
 Repair path: `mise run setup`, then `mise run setup:check` (see [Enable or repair agent hooks](../how-to/enable-or-repair-agent-hooks.md)).

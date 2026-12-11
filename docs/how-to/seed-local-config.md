@@ -20,7 +20,7 @@ Local config is personal and gitignored. Seeding creates it from tagged 1Passwor
    - `config/sync.config.local.json`: one `vaults` entry per tagged E2EE item.
 3. Run `mise run config:check`. It verifies both files exist and parse, then resolves every reference in one `op run` process. It prints variable names and presence only, never values. The one-time password is checked for presence only; its 30-second window applies when it is used.
 
-`config:init` refuses to overwrite either file. Re-run it with `--force` to re-seed both:
+If both files already exist, `config:init` refuses to overwrite them — and checks that before calling `op`, so a refused run spends no 1Password prompt. If exactly one file exists, it seeds only the missing one and leaves the other untouched, with no `--force` needed. Re-run it with `--force` to re-seed both:
 
 ```text
 mise run config:init -- --force

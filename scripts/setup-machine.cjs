@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 // Idempotent per-machine setup (`mise run setup`), run from this repo's root.
-// Supports two machine roles (resolved via --role, OBSIDIAN_MACHINE_ROLE, local.json,
+// Supports two machine roles (resolved via --role, OBSIDIAN_MACHINE_ROLE,
 // sync.config.json, or platform/GUI auto-detection):
 //
 //   - desktop  (default on Windows/macOS/Linux with GUI):

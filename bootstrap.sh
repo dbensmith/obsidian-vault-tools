@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bootstrap a machine without mise (Linux/WSL): install mise with its
+# Bootstrap a machine without mise (Linux, WSL, macOS): install mise with its
 # official installer, `mise trust`, `mise install`, then `mise run setup`.
 # Idempotent; safe to re-run.
 #

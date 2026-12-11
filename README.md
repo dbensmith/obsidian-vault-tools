@@ -8,9 +8,10 @@ Cross-machine tooling for Obsidian vaults that sync through Obsidian Sync. It li
 2. Sign in to 1Password (`op signin`, or unlock the desktop app). On a headless machine, use `op signin` or set `OP_SERVICE_ACCOUNT_TOKEN`.
 3. Run the bootstrap script for your platform:
    - Windows: `.\bootstrap.ps1`
-   - Linux/WSL: `./bootstrap.sh`
+   - Linux/WSL/macOS: `./bootstrap.sh`
+   To force the role for that bootstrap's setup run, pass `--role`: `./bootstrap.sh --role headless` (Windows: `.\bootstrap.ps1 --role headless`). The role is not persisted; later runs resolve it again.
 4. Bootstrap installs `mise` if missing, runs `mise trust` and `mise install`, stops before setup if `op` is missing, then runs `mise run setup`.
-5. Verify the machine: `mise run setup:check` (exit 1 means drift; fix it with `mise run setup`).
+5. Verify the machine: `mise run setup:check` (exit 0 means it matches; exit 1 means drift when the config loads; exit 2 means a step failed, including a fresh clone with no local config yet. Fix drift with `mise run setup`).
 
 Start with the [documentation index](docs/index.md).
 

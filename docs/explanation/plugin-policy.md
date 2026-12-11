@@ -6,7 +6,7 @@ This repository carries no plugin bundles and pins no plugin version or checksum
 
 Setup downloads a plugin's latest upstream release assets (`main.js`, `manifest.json`, optional `styles.css`) only when a vault lacks that plugin's `manifest.json`. A plugin already present is never overwritten, downgraded, or repaired by setup, and check mode never downloads anything or reports a version difference. The same seed-if-missing rule applies to tracked plugin settings in `config/plugin-data/` and to the CodeScript Toolkit startup script.
 
-The one exception is the Obsidian Linter's `data.json`: the canonical rules in `rules/obsidian-linter/data.json` are enforced on every setup run. Rules are this repository's own configuration, not upstream plugin code.
+The one exception is the Obsidian Linter's `data.json`: the canonical rules in `rules/obsidian-linter/data.json` are enforced on every setup run, unless that run uses `--no-sync`, which skips Sync and plugin deployment. Rules are this repository's own configuration, not upstream plugin code.
 
 ## Why the in-Obsidian updater owns versions
 

@@ -6,7 +6,7 @@ One vault has one sync client at a time. The machine role decides which.
 
 - The Obsidian app's built-in Sync moves vault content, continuously, from the app.
 - Setup verifies only: it cannot connect a remote vault non-interactively when an end-to-end password is required, so it prints the one-time in-app step instead.
-- Lint runs through the official Obsidian CLI inside the running app, using the vault's own Linter plugin. If the CLI, app, or vault registration is unavailable, lint falls back to the headless runner.
+- Lint runs through the official Obsidian CLI inside the running app, using the vault's own Linter plugin. In the default (`auto`) backend, if the CLI, app, or vault registration is unavailable, lint falls back to the headless runner.
 - Setup refuses to proceed while Obsidian Headless (`ob`) is linked for any vault on a desktop machine.
 
 ## Headless role
@@ -26,6 +26,6 @@ Setup enforces the canonical rules from `rules/obsidian-linter/data.json` into e
 
 ## How plugins and rules reach mobile
 
-Setup seeds missing plugins, their settings, and the canonical Linter rules into each vault's `.obsidian/`. Headless and desktop sync both keep `community-plugin` and `community-plugin-data` in the synced configs, so Obsidian Sync carries plugins and plugin data to mobile devices. Setup also maintains `community-plugins.json` and safe `app.json` settings in every vault.
+Setup seeds missing plugins, their settings, and the canonical Linter rules into each vault's `.obsidian/`. Plugins and plugin data reach mobile only while `community-plugin` and `community-plugin-data` stay in the synced configs: `setup:check` (both roles) reports drift when this repository config's effective list omits either one, and applying headless sync settings re-adds them, but desktop setup never applies or repairs synced configs, so the configured list itself must be correct on desktop. Setup also maintains `community-plugins.json` and safe `app.json` settings in every vault.
 
 Agents never run on mobile. Hooks are installed per machine on desktop and headless machines only; phones receive lint-clean notes, plugins, and rules through Sync.

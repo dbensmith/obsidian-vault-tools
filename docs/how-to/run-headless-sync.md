@@ -4,9 +4,9 @@ Headless setup installs a systemd user timer that lints changed notes, then runs
 
 ## Timer and interval
 
-- Units: `obsidian-vault-tools-sync.service` and `obsidian-vault-tools-sync.timer`, installed to `~/.config/systemd/user/` by `mise run setup` (headless role only).
-- Schedule: 2 minutes after boot, then every `headless.syncInterval` from `config/sync.config.json` (default `3min`). The timer is persistent, so missed runs catch up after downtime.
-- Each run lints notes changed since the last successful run with the vault's own Linter plugin, then syncs once. A note that cannot be linted is logged by its vault-relative path and does not block sync. The run exits non-zero only when a sync fails.
+- Units: `obsidian-vault-tools-sync.service` and `obsidian-vault-tools-sync.timer`, installed to `$XDG_CONFIG_HOME/systemd/user/` when `XDG_CONFIG_HOME` is set, otherwise `~/.config/systemd/user/`, by `mise run setup` (headless role only).
+- Schedule: 2 minutes after boot, then every `headless.syncInterval` from `config/sync.config.json` (default `3min`; it must be a valid systemd time span, or setup fails). The timer is persistent, so missed runs catch up after downtime.
+- Each run lints notes changed since the last successful run with the vault's own Linter plugin, then syncs once; the first run (no recorded timestamp) lints the whole vault. A note that cannot be linted is logged by its vault-relative path and does not block sync. Lint failures never change the exit code: a failed sync exits 1, and usage/config errors exit 2.
 
 ## Linger
 
@@ -22,7 +22,8 @@ sudo loginctl enable-linger <user>
 
 ```text
 mise run sync:headless        # lint changed notes, then sync every vault once
-mise run sync:headless:dry    # lint check only; no sync, no state update
+mise run sync:headless -- --vault <folder>  # same, for one vault only (also on sync:headless:dry)
+mise run sync:headless:dry    # lint check only; no sync, no state-file update (a transient per-vault lock only)
 journalctl --user -u obsidian-vault-tools-sync.service -f
 systemctl --user list-timers obsidian-vault-tools-sync.timer
 ```

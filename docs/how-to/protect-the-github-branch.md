@@ -9,7 +9,7 @@ Apply the ruleset in `.github/rulesets/main.json` after this repository exists o
    mise run github:protect
    ```
 
-   This creates the ruleset if missing, updates it if it differs, and does nothing if it already matches. It reads `.github/rulesets/main.json` and writes only to GitHub.
+   This creates the ruleset if missing, updates it if it differs, and does nothing if it already matches. It reads `.github/rulesets/main.json` and writes only to GitHub. Both tasks accept `--repo owner/name` to target another repository (for example `mise run github:protect -- --repo owner/name`); without it, the repository is resolved from the current clone.
 3. Verify at any time:
 
    ```text

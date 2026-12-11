@@ -14,7 +14,7 @@ Triggers on pushes to `main` and `renovate/**`, and on pull requests. Permission
 
 | Job | Runs |
 | --- | --- |
-| `check` | `mise trust`, then `mise run check` (all tests, the PII guard, and `node --check` on every `.cjs` file) |
+| `check` | Checkout, then the mise action, then `mise trust`, then `mise run check` (all tests, the PII guard, and `node --check` on every `.cjs` file) |
 | `gitleaks` | Secret scan over the full history (`fetch-depth: 0`) |
 
 ## Branch ruleset (`.github/rulesets/main.json`)
