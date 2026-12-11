@@ -22,6 +22,14 @@ function serializeJson(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
+// Hex SHA-256 of string/Buffer data, or null for null/undefined input: an
+// unreadable lockfile must fail a stamp comparison closed instead of
+// throwing (the setup-machine linter-deps stamp).
+function sha256Hex(data) {
+  if (data === null || data === undefined) return null;
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
 // Non-throwing JSON probe (writers.cjs readJsonInfo shape, kept canonical):
 // { exists, text, parsed, parseError }. An unreadable file reports
 // exists:false; an existing but malformed file reports parseError.
@@ -158,6 +166,8 @@ module.exports = {
   readJson,
   tryReadJson,
   serializeJson,
+  sha256Hex,
+  compareStrings,
   writeAtomic,
   writeJsonIfChanged,
   writeTextIfChanged,

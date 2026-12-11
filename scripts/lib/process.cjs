@@ -406,6 +406,27 @@ function pollUntil(fn, opts = {}) {
   }
 }
 
+// Async twin of pollUntil: probe-first, but fn may be async and the wait
+// between probes is awaited (opts.sleep is an async (ms) => Promise). Same
+// deadline semantics: first truthy value wins, null on timeout (a
+// timeoutMs: 0 still probes once). fn throws propagate.
+async function pollUntilAsync(fn, opts = {}) {
+  if (typeof fn !== 'function') throw new TypeError('pollUntilAsync requires a function');
+  const timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : 30000;
+  const intervalMs = opts.intervalMs !== undefined ? opts.intervalMs : 500;
+  const waitFn = typeof opts.sleep === 'function'
+    ? opts.sleep
+    : (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+  const nowFn = typeof opts.now === 'function' ? opts.now : Date.now;
+  const start = nowFn();
+  for (;;) {
+    const value = await fn();
+    if (value) return value;
+    if (nowFn() - start >= timeoutMs) return null;
+    await waitFn(intervalMs);
+  }
+}
+
 module.exports = {
   normalizeRunResult,
   runSync,
@@ -413,4 +434,6 @@ module.exports = {
   resolveNode,
   sleep,
   pollUntil,
+  pollUntilAsync,
+  firstLine,
 };

@@ -366,24 +366,8 @@ function adaptSecrets(deps = {}) {
     return adaptSecrets(created);
   }
 
-const defaultSecrets = createSecrets();
-
-function getSecret(name, opts) {
-  return defaultSecrets.getSecret(name, opts);
-}
-
-function getSecretRef(name, opts) {
-  return defaultSecrets.getSecretRef(name, opts);
-}
-
-function resolveBatch(names, opts) {
-  return defaultSecrets.resolveBatch(names, opts);
-}
-
 module.exports = {
-  TEMPLATE_FILE,
   NAME_RE,
-  OP_AUTH_RE,
   ACCOUNT_SECRET_NAMES,
   E2EE_SECRET_PREFIX,
   isOpAuthError,
@@ -395,7 +379,4 @@ module.exports = {
   createSecrets,
   adaptSecrets,
   runOpCommand,
-  getSecret,
-  getSecretRef,
-  resolveBatch,
 };

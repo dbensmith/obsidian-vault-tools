@@ -89,7 +89,7 @@ function parseHarnessList(value) {
 }
 
 // Config directory for a harness under a home directory
-// (opts: homedir/homeDir/home via config.homeDirOf). Throws on unknown.
+// (opts: { homedir } via config.homeDirOf). Throws on unknown.
 function harnessConfigDir(harness, opts = {}) {
   const canonical = normalizeHarness(harness);
   return path.join(homeDirOf(opts), ...HARNESSES[canonical].configDirSegments);

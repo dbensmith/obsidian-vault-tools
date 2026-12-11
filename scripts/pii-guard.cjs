@@ -258,8 +258,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  usage,
-  parseArgs,
   loadDenyList,
   scanText,
   scanContent,

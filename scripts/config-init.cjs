@@ -42,7 +42,7 @@
 // `mise run config:init`, `mise run config:check`, `mise run setup`,
 // `mise run setup:check`.
 const fs = require('node:fs');
-const { SECRETS_TEMPLATE_FILE, LOCAL_CONFIG_FILE } = require('./lib/config.cjs');
+const { SECRETS_TEMPLATE_FILE, LOCAL_CONFIG_FILE, OP_INSTALL_URL } = require('./lib/config.cjs');
 const fsLib = require('./lib/fs.cjs');
 const cliLib = require('./lib/cli.cjs');
 const secretsLib = require('./lib/secrets.cjs');
@@ -54,7 +54,6 @@ const E2EE_TAG = `${TAG_PREFIX}/e2ee`;
 const VAULT_TAG_PREFIX = `${TAG_PREFIX}/vault/`;
 const REMOTE_TAG_PREFIX = `${TAG_PREFIX}/remote/`;
 const OP_ITEMS_COMMAND = ['item', 'list', '--tags', TAG_PREFIX, '--format', 'json'];
-const OP_INSTALL_URL = 'https://developer.1password.com/docs/cli/get-started/';
 
 function usage() {
   return [
@@ -120,12 +119,6 @@ function tagsWithPrefix(item, prefix) {
   return item.tags.filter((t) => t.startsWith(prefix) && t.slice(prefix.length) !== '');
 }
 
-// TODO(lib): lib/fs.cjs has this comparator internally but does not export
-// it; import it from there once the frozen API is extended.
-function compareStrings(a, b) {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 // Build both local config files from one `op item list` response (an array
 // of item overviews). Pure: no I/O, no `op` process. Throws clear errors
 // for a missing/duplicate account item, an E2EE item without exactly one
@@ -178,7 +171,7 @@ function buildConfigFromItems(rawItems) {
       item,
     });
   }
-  vaults.sort((a, b) => compareStrings(a.folder, b.folder));
+  vaults.sort((a, b) => fsLib.compareStrings(a.folder, b.folder));
 
   const ref = (item, field) => `${'op'}://${item.vaultId}/${item.id}/${field}`;
   // 1Password field LABELS per account secret (op item list has no field IDs).
@@ -294,8 +287,6 @@ if (require.main === module) {
 
 module.exports = {
   OP_ITEMS_COMMAND,
-  parseArgs,
   buildConfigFromItems,
   runConfigInit,
-  main,
 };

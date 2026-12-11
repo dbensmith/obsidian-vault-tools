@@ -83,9 +83,9 @@ describe('harness config locations', () => {
     );
   });
 
-  it('accepts aliases and home/homeDir spellings, and throws on unknown', () => {
-    assert.equal(harnessConfigDir('gemini', { home }), path.join(home, '.gemini'));
-    assert.equal(harnessConfigDir('claude', { homeDir: home }), path.join(home, '.claude'));
+  it('accepts harness aliases and the homedir spelling only, and throws on unknown', () => {
+    assert.equal(harnessConfigDir('gemini', { homedir: home }), path.join(home, '.gemini'));
+    assert.equal(harnessConfigDir('claude', { homedir: home }), path.join(home, '.claude'));
     assert.throws(() => harnessConfigDir('bogus', { homedir: home }), /unknown harness/);
     assert.throws(() => harnessConfigFile('bogus', { homedir: home }), /unknown harness/);
   });

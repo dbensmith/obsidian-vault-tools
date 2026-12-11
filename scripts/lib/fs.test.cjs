@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-  readText, readJson, tryReadJson, serializeJson,
+  readText, readJson, tryReadJson, serializeJson, sha256Hex, compareStrings,
   writeAtomic, writeJsonIfChanged, writeTextIfChanged, walkFiles,
 } = require('./fs.cjs');
 const { tmpDir, cleanupDir, withTmpDir } = require('./test-helpers.cjs');
@@ -21,6 +21,26 @@ describe('readText / serializeJson', () => {
 
   it('serializes with 2-space indent and a trailing newline', () => {
     assert.equal(serializeJson({ b: 1 }), '{\n  "b": 1\n}\n');
+  });
+});
+
+describe('sha256Hex / compareStrings', () => {
+  it('hashes strings and Buffers, and returns null for null/undefined', () => {
+    // SHA-256 of "abc" (FIPS 180-4 example vector).
+    assert.equal(
+      sha256Hex('abc'),
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    );
+    assert.equal(sha256Hex(Buffer.from('abc')), sha256Hex('abc'));
+    assert.equal(sha256Hex(null), null);
+    assert.equal(sha256Hex(undefined), null);
+  });
+
+  it('compares strings in code-unit order', () => {
+    assert.equal(compareStrings('a', 'b'), -1);
+    assert.equal(compareStrings('b', 'a'), 1);
+    assert.equal(compareStrings('a', 'a'), 0);
+    assert.deepEqual(['b', 'a', 'c'].sort(compareStrings), ['a', 'b', 'c']);
   });
 });
 

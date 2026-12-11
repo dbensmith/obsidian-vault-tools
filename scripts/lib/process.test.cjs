@@ -3,7 +3,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { normalizeRunResult, runSync, which, resolveNode, sleep, pollUntil } = require('./process.cjs');
+const { normalizeRunResult, runSync, which, resolveNode, sleep, pollUntil, pollUntilAsync, firstLine } = require('./process.cjs');
 const { tmpDir, cleanupDir } = require('./test-helpers.cjs');
 
 describe('normalizeRunResult', () => {
@@ -269,5 +269,56 @@ describe('sleep and pollUntil', () => {
 
   it('pollUntil rejects a non-function probe', () => {
     assert.throws(() => pollUntil(null), /requires a function/);
+  });
+
+  it('pollUntilAsync returns the first truthy async probe value immediately', async () => {
+    let calls = 0;
+    const value = await pollUntilAsync(async () => { calls += 1; return { ok: true }; }, { timeoutMs: 1000, intervalMs: 10 });
+    assert.deepEqual(value, { ok: true });
+    assert.equal(calls, 1);
+  });
+
+  it('pollUntilAsync retries until truthy using the injected sleep/now', async () => {
+    let now = 0;
+    let calls = 0;
+    const value = await pollUntilAsync(
+      async () => { calls += 1; return calls >= 3 ? 'ready' : null; },
+      { timeoutMs: 1000, intervalMs: 100, now: () => now, sleep: async (ms) => { now += ms; } },
+    );
+    assert.equal(value, 'ready');
+    assert.equal(calls, 3);
+  });
+
+  it('pollUntilAsync returns null on timeout and probes at least once', async () => {
+    let now = 0;
+    let calls = 0;
+    const value = await pollUntilAsync(
+      async () => { calls += 1; return null; },
+      { timeoutMs: 250, intervalMs: 100, now: () => now, sleep: async (ms) => { now += ms; } },
+    );
+    assert.equal(value, null);
+    assert.ok(calls >= 3);
+    let zeroCalls = 0;
+    assert.equal(
+      await pollUntilAsync(async () => { zeroCalls += 1; return null; }, { timeoutMs: 0, intervalMs: 1 }),
+      null,
+    );
+    assert.equal(zeroCalls, 1);
+  });
+
+  it('pollUntilAsync rejects a non-function probe and propagates probe throws', async () => {
+    await assert.rejects(() => pollUntilAsync(null), /requires a function/);
+    await assert.rejects(
+      () => pollUntilAsync(async () => { throw new Error('probe failed'); }),
+      /probe failed/,
+    );
+  });
+
+  it('firstLine returns the trimmed first line', () => {
+    assert.equal(firstLine('one\ntwo\n'), 'one');
+    assert.equal(firstLine('  padded  \r\nrest'), 'padded');
+    assert.equal(firstLine(''), '');
+    assert.equal(firstLine(null), '');
+    assert.equal(firstLine(undefined), '');
   });
 });

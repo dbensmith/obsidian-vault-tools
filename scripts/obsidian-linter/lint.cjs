@@ -31,16 +31,15 @@ const configLib = require('../lib/config.cjs');
 const fsLib = require('../lib/fs.cjs');
 const cliLib = require('../lib/cli.cjs');
 const processLib = require('../lib/process.cjs');
+const { lineDiff, formatLintResult } = require('../lib/lint-result.cjs');
 const {
-  lineDiff,
   isMarkdownPath,
   isHiddenRel,
   toVaultRel,
   collectTargetFiles,
   collectChangedMdInVault,
-  extractHookFilePaths,
-  formatLintResult,
-} = require('./lint-shared.cjs');
+} = require('../lib/vault-files.cjs');
+const { extractHookFilePaths } = require('../lib/hook-payload.cjs');
 
 // Timestamps must carry the same UTC offset Obsidian (Chromium) writes, or yaml-timestamp rewrites
 // `created`/`updated` on every run. Node's ICU cannot map some newer Windows zone IDs (e.g.
@@ -93,28 +92,17 @@ let VAULT = null;
 // .obsidian/plugins/obsidian-linter/ directory.
 function resolvePluginDir(vaultDir = VAULT) {
   if (!vaultDir) return null;
-  return path.join(vaultDir, VAULT_CONFIG_DIR, 'plugins', 'obsidian-linter');
+  return path.join(vaultDir, VAULT_CONFIG_DIR, 'plugins', configLib.LINTER_PLUGIN_ID);
 }
 
 // Settings come from the target vault's plugin data.json, falling back to this
 // repo's canonical rules (rules/obsidian-linter/data.json).
 function resolvePluginDataPath(vaultDir = VAULT) {
   if (vaultDir) {
-    const targetData = path.join(vaultDir, VAULT_CONFIG_DIR, 'plugins', 'obsidian-linter', 'data.json');
+    const targetData = path.join(vaultDir, VAULT_CONFIG_DIR, 'plugins', configLib.LINTER_PLUGIN_ID, 'data.json');
     if (fs.existsSync(targetData)) return targetData;
   }
   return CANONICAL_RULES_DATA;
-}
-
-// Never-throw config for vault resolution: a broken local config degrades to
-// adhoc --vault / OBSIDIAN_VAULT / extra-vaults operation (the hook fast
-// path's contract). TODO(lib): loadConfigSafe was not built in wave 1.
-function loadConfigSafe(opts = {}) {
-  try {
-    return configLib.loadConfig(opts);
-  } catch {
-    return null;
-  }
 }
 
 function resolveVault(vaultArg, cfg, opts = {}) {
@@ -271,7 +259,7 @@ async function loadLinter() {
 }
 
 // Targets are resolved cwd-first (vault-relative fallback), deduplicated and
-// sorted by collectTargetFiles in lint-shared.cjs; unreadable subdirectories
+// sorted by collectTargetFiles in lib/vault-files.cjs; unreadable subdirectories
 // are skipped instead of aborting the run.
 function collect(args) {
   return collectTargetFiles(VAULT, args, { cwd: process.cwd() });
@@ -302,7 +290,7 @@ async function main() {
   }
   const { flags, values, rest: initialTargets } = parsed;
   const vaultArg = values.vault;
-  const cfg = loadConfigSafe();
+  const cfg = configLib.loadConfigSafe();
 
   if (flags.help) {
     console.log(USAGE);

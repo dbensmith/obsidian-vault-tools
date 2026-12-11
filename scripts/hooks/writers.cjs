@@ -37,7 +37,7 @@ const processLib = require('../lib/process.cjs');
 const cliLib = require('../lib/cli.cjs');
 const harnessLib = require('../lib/harnesses.cjs');
 
-const AGENT_HOOK_SCRIPT = path.join(__dirname, 'agent-hook.cjs');
+const AGENT_HOOK_SCRIPT = configLib.AGENT_HOOK_SCRIPT;
 const AGENT_HOOK_MARKER = 'agent-hook.cjs';
 const LEGACY_MARKER = 'obsidian-lint.cjs';
 const OWNED_MARKERS = [AGENT_HOOK_MARKER, LEGACY_MARKER];
@@ -870,6 +870,5 @@ module.exports = {
   buildOpenCodePlugin,
   parseBakedPaths,
   parseHarnessList,
-  verifyInstalledHookOnScratch,
   installAgentHooks,
 };

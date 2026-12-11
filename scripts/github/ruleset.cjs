@@ -421,7 +421,7 @@ function findCurrentRuleset(repo, desired, runner) {
 
 function desiredFromOpts(opts) {
   if (opts.desired) return validateRuleset(opts.desired, 'ruleset');
-  return loadRuleset(opts.rulesetPath || opts.path || RULESET_PATH);
+  return loadRuleset(opts.rulesetPath || RULESET_PATH);
 }
 
 // Shared apply/check prologue: load the desired ruleset, resolve the runner
@@ -561,19 +561,11 @@ if (require.main === module) {
 }
 
 module.exports = {
-  REPO_ROOT,
   RULESET_PATH,
   RENOVATE_APP_ID,
-  validateRepo,
-  validateRuleset,
   loadRuleset,
-  projectOntoDesired,
   diffRuleset,
   rulesetsEqual,
-  createGhRunner,
-  resolveRepo,
-  listRulesets,
-  getRuleset,
   applyRuleset,
   checkRuleset,
   parseArgs,

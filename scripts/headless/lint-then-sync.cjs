@@ -27,7 +27,6 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
 
 const common = require('../obsidian-sync/common.cjs');
 const configLib = require('../lib/config.cjs');
@@ -35,16 +34,11 @@ const secretsLib = require('../lib/secrets.cjs');
 const cliLib = require('../lib/cli.cjs');
 const fsLib = require('../lib/fs.cjs');
 const processLib = require('../lib/process.cjs');
-const {
-  collectVaultMd,
-  toVaultRel,
-  parseLintOutput,
-  normalizeLintError,
-  normalizeLintResult,
-} = require('../obsidian-linter/lint-shared.cjs');
+const { collectVaultMd, toVaultRel } = require('../lib/vault-files.cjs');
+const { normalizeLintError, normalizeLintResult } = require('../lib/lint-result.cjs');
 
 const DEFAULT_STATE_FILENAME = 'lint-then-sync-state.json';
-const DEFAULT_LINT_SCRIPT = path.join(__dirname, '..', 'obsidian-linter', 'lint.cjs');
+const DEFAULT_LINT_SCRIPT = configLib.LINTER_HEADLESS_SCRIPT;
 const DEFAULT_SYNC_TIMEOUT_MS = 1800000;
 const DEFAULT_LINT_TIMEOUT_MS = 600000;
 const DEFAULT_LINT_BATCH_SIZE = 100;
@@ -102,7 +96,7 @@ function redactSyncOutput(text, opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Vault note selection (walkFiles via lint-shared: sorted, tolerant)
+// Vault note selection (walkFiles via lib/vault-files: sorted, tolerant)
 // ---------------------------------------------------------------------------
 function collectVaultNotes(vaultDir) {
   return collectVaultMd(vaultDir);
@@ -121,10 +115,7 @@ function selectChangedNotes(vaultDir, sinceMs) {
 // State file: { "vaults": { "<folder>": <timestamp ms> } }
 // ---------------------------------------------------------------------------
 function stateKeyForVault(vault) {
-  if (!vault) return 'vault';
-  return vault.folder || vault.remoteVault
-    || (vault.path ? path.basename(String(vault.path)) : '')
-    || 'vault';
+  return configLib.vaultKey(vault) || 'vault';
 }
 
 function normalizeStateMap(parsed) {
@@ -158,10 +149,7 @@ function saveState(stateFile, vaultsMap) {
 function lockPathForVault(vault, stateDir) {
   const folder = stateKeyForVault(vault);
   const safe = folder.replace(/[^A-Za-z0-9_.-]/g, '_') || 'vault';
-  const hash = crypto.createHash('sha256')
-    .update(`${vault && vault.path ? String(vault.path) : ''}\0${folder}`)
-    .digest('hex')
-    .slice(0, 8);
+  const hash = fsLib.sha256Hex(`${vault && vault.path ? String(vault.path) : ''}\0${folder}`).slice(0, 8);
   return path.join(stateDir, `lint-then-sync-${safe}-${hash}.lock`);
 }
 
@@ -559,30 +547,12 @@ if (require.main === module) {
 }
 
 module.exports = {
-  DEFAULT_STATE_FILENAME,
-  DEFAULT_LINT_SCRIPT,
   parseArgs,
-  usage,
-  toMs,
   collectVaultNotes,
   selectChangedNotes,
-  toVaultRel,
-  stateKeyForVault,
   loadState,
-  saveState,
-  normalizeStateMap,
   lockPathForVault,
-  parseLockPid,
-  isProcessAlive,
   acquireLock,
-  parseLintOutput,
-  normalizeLintResult,
-  defaultLintVault,
-  runObSync,
-  resolveVaults,
-  processVault,
   runLintThenSync,
   main,
-  redactSyncOutput,
-  secretValuesToRedact,
 };

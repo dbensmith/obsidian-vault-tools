@@ -18,24 +18,23 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
 const obsidianApp = require('../obsidian-app.cjs');
 
 const configLib = require('../lib/config.cjs');
 const cliLib = require('../lib/cli.cjs');
 const processLib = require('../lib/process.cjs');
 const { parseEvalOutput } = require('../lib/obsidian-eval.cjs');
+const { formatLintResult } = require('../lib/lint-result.cjs');
 const {
   isMarkdownPath,
   isHiddenRel,
   toVaultRel,
   collectTargetFiles,
   collectChangedMdInVault,
-  extractHookFilePaths,
-  formatLintResult,
-} = require('./lint-shared.cjs');
+} = require('../lib/vault-files.cjs');
+const { extractHookFilePaths } = require('../lib/hook-payload.cjs');
 
-const LINT_FALLBACK = path.join(__dirname, 'lint.cjs');
+const LINT_FALLBACK = configLib.LINTER_HEADLESS_SCRIPT;
 const EVAL_BATCH_SIZE = 40;
 
 const USAGE = 'Usage: node obsidian-lint.cjs [--vault <dir|name>] [--all] [--check] [--diff] [--quiet]\n'
@@ -48,26 +47,6 @@ const {
   runObsidianCli,
   ensureObsidianRunning,
 } = obsidianApp;
-
-// Never-throw config (LINT-10): a broken synced config must not stop the
-// linter from running against an adhoc --vault / OBSIDIAN_VAULT. The stub
-// is built through the same defaults loadConfig uses, with {hostname}
-// substituted (the old stub kept the literal placeholder).
-// TODO(lib): loadConfigSafe was not built in wave 1; keep this local until it is.
-function loadConfigSafe(opts = {}) {
-  try {
-    return configLib.loadConfig(opts);
-  } catch {
-    return {
-      repoRoot: configLib.REPO_ROOT,
-      rootPath: configLib.resolveRootPath('~/Obsidian'),
-      role: 'auto',
-      deviceName: `${os.hostname()} (headless)`,
-      defaults: {},
-      vaults: [],
-    };
-  }
-}
 
 function findRegisteredVault(vaultDir, obsJson = readObsidianJson()) {
   if (!obsJson || !obsJson.vaults || typeof obsJson.vaults !== 'object') return null;
@@ -251,7 +230,7 @@ async function main(rawArgv = process.argv.slice(2)) {
     return runHeadlessFallback(args, stdinText);
   }
 
-  const cfg = loadConfigSafe();
+  const cfg = configLib.loadConfigSafe();
   const role = configLib.resolveMachineRole(cfg, { env: process.env });
   const check = flags.check;
   const diff = flags.diff;
@@ -365,5 +344,4 @@ if (require.main === module) {
 
 module.exports = {
   lintVaultViaCli,
-  main,
 };

@@ -3,7 +3,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { normalizePayload, cwdFrom, extractHookFilePath } = require('./hook-payload.cjs');
+const { normalizePayload, cwdFrom, extractHookFilePath, extractHookFilePaths } = require('./hook-payload.cjs');
 
 describe('hook-payload normalizePayload', () => {
   it('defaults a missing harness to claude and a missing event to post-edit', () => {
@@ -41,5 +41,46 @@ describe('hook-payload extractHookFilePath', () => {
 
   it('accepts a JSON string payload', () => {
     assert.equal(extractHookFilePath(JSON.stringify({ tool_input: { file_path: 'a.md' } })), 'a.md');
+  });
+});
+
+describe('hook-payload extractHookFilePaths (plural, all-paths view)', () => {
+  it('returns the single path for an ordinary payload', () => {
+    assert.deepEqual(extractHookFilePaths({ tool_input: { file_path: 'a.md' } }), ['a.md']);
+    assert.deepEqual(extractHookFilePaths({ toolInput: { filePath: 'b.md' } }), ['b.md']);
+  });
+
+  it('merges distinct paths under both tool_input and toolInput', () => {
+    assert.deepEqual(
+      extractHookFilePaths({
+        tool_input: { file_path: 'a.md' },
+        toolInput: { file_path: 'b.md' },
+      }),
+      ['a.md', 'b.md'],
+    );
+  });
+
+  it('keeps direct filePaths alongside tool_input', () => {
+    assert.deepEqual(
+      extractHookFilePaths({ tool_input: { file_path: 'a.md' }, filePaths: ['c.md', 'a.md'] }),
+      ['a.md', 'c.md'],
+    );
+  });
+
+  it('deduplicates across views and tolerates empty payloads', () => {
+    assert.deepEqual(
+      extractHookFilePaths({ tool_input: { path: 'a.md' }, toolInput: { path: 'a.md' } }),
+      ['a.md'],
+    );
+    assert.deepEqual(extractHookFilePaths({}), []);
+    assert.deepEqual(extractHookFilePaths(null), []);
+    assert.deepEqual(extractHookFilePaths(undefined), []);
+    assert.deepEqual(extractHookFilePaths('not json'), []);
+  });
+
+  it('does not change normalizePayload / extractHookFilePath single-view semantics', () => {
+    const payload = { tool_input: { file_path: 'a.md' }, toolInput: { file_path: 'b.md' } };
+    assert.deepEqual(normalizePayload(payload, 'claude', 'post-edit').filePaths, ['a.md']);
+    assert.equal(extractHookFilePath(payload), 'a.md');
   });
 });

@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {
   tmpDir, cleanupDir, withTmpDir, fakeHomeOpts, writeNote, makeVault,
-  installFakeLinter, recordingRun, fakeRunBatch, collectLogs, opRef,
+  installFakeLinter, installThrowingLinter, recordingRun, fakeRunBatch, collectLogs, opRef,
   readJson, writeJson, FAKE_LINTER_DIR,
 } = require('./test-helpers.cjs');
 
@@ -52,9 +52,9 @@ describe('fakeHomeOpts', () => {
   });
 
   it('lets extra override individual keys', () => {
-    const opts = fakeHomeOpts('/home/user', { nodePath: '/custom/node', checkOnly: true });
+    const opts = fakeHomeOpts('/home/user', { nodePath: '/custom/node', check: true });
     assert.equal(opts.nodePath, '/custom/node');
-    assert.equal(opts.checkOnly, true);
+    assert.equal(opts.check, true);
   });
 });
 
@@ -100,6 +100,18 @@ describe('installFakeLinter', () => {
           fs.readFileSync(path.join(FAKE_LINTER_DIR, name), 'utf8'),
         );
       }
+    });
+  });
+
+  it('installThrowingLinter patches runLinterFile to throw for the named file only', async () => {
+    await withTmpDir('helpers-throwing-', (dir) => {
+      const pluginDir = installThrowingLinter(dir, { file: 'Broken.md', message: 'YAML parse error: custom' });
+      const main = fs.readFileSync(path.join(pluginDir, 'main.js'), 'utf8');
+      assert.ok(main.includes('file.path === "Broken.md"'), 'guard keys on the named vault-relative path');
+      assert.ok(main.includes('YAML parse error: custom'));
+      // The rest of the fixture bundle is untouched.
+      assert.ok(main.includes('async loadSettings()'));
+      assert.ok(main.includes('shouldIgnoreFile(file)'));
     });
   });
 

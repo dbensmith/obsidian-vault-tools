@@ -29,13 +29,15 @@ function normalizeFlag(flag) {
 // parseArgs(argv, spec) where spec is:
 //   booleans:  ['--force', '--dry-run', ...]   (dashes optional)
 //   values:    ['--from-json', ...]           (--x v and --x=v; empty is an error)
+//   multis:    ['--harness', ...]             (like values, but repeated
+//                                              occurrences accumulate in order)
 //   commands:  ['apply', 'check']             (first positional, validated)
 //   restAfter: '--checker'                    (everything after goes to rest verbatim)
 // --help/-h is always a boolean (flags.help). '--' ends flag parsing.
 // Returns { flags, values, command, rest }: flags default false, values
-// default null, positionals (other than a validated command) collect in
-// rest. Unknown options, missing values, unknown commands, and (with
-// commands) extra positionals throw UsageError.
+// default null (multi values default to []), positionals (other than a
+// validated command) collect in rest. Unknown options, missing values,
+// unknown commands, and (with commands) extra positionals throw UsageError.
 function parseArgs(argv = [], spec = {}) {
   const args = Array.from(argv || [], String);
   const boolByFlag = new Map();
@@ -55,6 +57,12 @@ function parseArgs(argv = [], spec = {}) {
     const flag = normalizeFlag(raw);
     valByFlag.set(flag, camelCase(flag));
     values[camelCase(flag)] = null;
+  }
+  const multiByFlag = new Map();
+  for (const raw of spec.multis || []) {
+    const flag = normalizeFlag(raw);
+    multiByFlag.set(flag, camelCase(flag));
+    values[camelCase(flag)] = [];
   }
   const commands = Array.isArray(spec.commands) && spec.commands.length ? spec.commands : null;
   const restAfter = spec.restAfter || null;
@@ -76,13 +84,14 @@ function parseArgs(argv = [], spec = {}) {
         flags[boolByFlag.get(namePart)] = true;
         continue;
       }
-      if (valByFlag.has(namePart)) {
+      if (valByFlag.has(namePart) || multiByFlag.has(namePart)) {
         let v;
         if (eq !== -1) v = a.slice(eq + 1);
         else if (i + 1 < args.length) v = args[++i];
         else throw new UsageError(`${namePart} requires a value`);
         if (v === '') throw new UsageError(`${namePart} requires a value`);
-        values[valByFlag.get(namePart)] = v;
+        if (multiByFlag.has(namePart)) values[multiByFlag.get(namePart)].push(v);
+        else values[valByFlag.get(namePart)] = v;
         continue;
       }
       throw new UsageError(`unknown option: ${a}`);

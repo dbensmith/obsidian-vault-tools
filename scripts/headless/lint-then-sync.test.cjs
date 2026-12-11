@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const {
-  tmpDir, cleanupDir, writeNote, makeVault, collectLogs, recordingRun,
+  tmpDir, cleanupDir, writeNote, makeVault, collectLogs, recordingRun, installThrowingLinter,
 } = require('../lib/test-helpers.cjs');
 const {
   parseArgs,
@@ -254,29 +254,7 @@ describe('lint-then-sync run', () => {
     const root = tmpDir('lts-real-lint-');
     try {
       const vault = makeVault(root);
-      const pluginDir = path.join(vault.path, '.obsidian', 'plugins', 'obsidian-linter');
-      fs.mkdirSync(pluginDir, { recursive: true });
-      fs.writeFileSync(path.join(pluginDir, 'manifest.json'), JSON.stringify({
-        id: 'obsidian-linter', name: 'Obsidian Linter', version: '0.0.0-test',
-      }), 'utf8');
-      fs.writeFileSync(path.join(pluginDir, 'main.js'), [
-        "'use strict';",
-        "const { Plugin } = require('obsidian');",
-        'class P extends Plugin {',
-        '  async loadSettings() { try { this.settings = await this.loadData(); } catch { this.settings = {}; } }',
-        "  isMarkdownFile(f) { return String(f.extension || '').toLowerCase() === 'md'; }",
-        '  shouldIgnoreFile() { return false; }',
-        '  async runLinterFile(f) {',
-        "    if (f.path === 'Broken.md') throw new Error('YAML parse error: unexpected token');",
-        '    const original = await this.app.vault.read(f);',
-        "    const cleaned = original.split('\\n').map((l) => l.replace(/[ \\t]+$/, '')).join('\\n');",
-        '    if (cleaned !== original) await this.app.vault.modify(f, cleaned);',
-        '  }',
-        '}',
-        'module.exports = P;',
-        'module.exports.default = P;',
-        '',
-      ].join('\n'), 'utf8');
+      installThrowingLinter(vault.path, { file: 'Broken.md' });
       writeNote(vault.path, 'Broken.md', '# Broken\n\nBody\n');
       const goodPath = writeNote(vault.path, 'Good.md', '# Good\n\nBody   \n');
 

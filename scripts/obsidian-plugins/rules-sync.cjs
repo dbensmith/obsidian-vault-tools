@@ -14,7 +14,6 @@
 //   --relint  After pushing any rule change, run `obsidian-lint.cjs --all` once via the CLI.
 
 const fs = require('node:fs');
-const path = require('node:path');
 const c = require('../obsidian-sync/common.cjs');
 const configLib = require('../lib/config.cjs');
 const cliLib = require('../lib/cli.cjs');
@@ -72,7 +71,7 @@ async function syncLinterRules(cfg = c.loadConfig(), opts = {}) {
 
   let relintExit = null;
   if (!check && relint && pushed.length > 0) {
-    const obsLint = path.join(__dirname, '..', 'obsidian-linter', 'obsidian-lint.cjs');
+    const obsLint = configLib.OBSIDIAN_LINT_SCRIPT;
     const runner = opts.runRelint || (() => processLib.runSync(process.execPath, [obsLint, '--all'], { stdio: 'inherit', windowsHide: true }));
     const normalized = processLib.normalizeRunResult(runner());
     relintExit = normalized.error ? 2 : normalized.status;
@@ -148,7 +147,6 @@ if (require.main === module) {
 
 module.exports = {
   CANONICAL_REL,
-  resolveCanonicalPath,
   checkLinterRulesSync,
   syncLinterRules,
 };

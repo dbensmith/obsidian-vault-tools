@@ -256,7 +256,7 @@ describe('e2eeSecretName and redactSecrets', () => {
 describe('wave-1 secrets additions (CORE-2/3/14)', () => {
   const secretsLib = require('./secrets.cjs');
 
-  it('exports the single NAME_RE and the superset OP_AUTH_RE / isOpAuthError', () => {
+  it('exports the single NAME_RE and the superset isOpAuthError pattern', () => {
     assert.equal(secretsLib.NAME_RE.test('OBSIDIAN_EMAIL'), true);
     assert.equal(secretsLib.NAME_RE.test('NOT A NAME'), false);
     assert.equal(secretsLib.isOpAuthError('op: not signed in'), true);

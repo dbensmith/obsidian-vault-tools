@@ -45,7 +45,7 @@ const STARTUP_SCRIPT_SOURCE = path.join(CODE_SCRIPT_TOOLKIT_DIR, 'update-plugins
 const STARTUP_SCRIPT_DEST_REL = 'scripts/codescript-toolkit/update-plugins-startup.js';
 const REQUIRED_ASSETS = ['main.js', 'manifest.json'];
 const OPTIONAL_ASSETS = ['styles.css'];
-const LINTER_ID = 'obsidian-linter';
+const LINTER_ID = configLib.LINTER_PLUGIN_ID;
 // Vault-relative path of the canonical Linter rules inside a vault. This
 // module owns it (rules-sync.cjs derives its CANONICAL_REL from here).
 const LINTER_DATA_REL = path.join('.obsidian', 'plugins', LINTER_ID, 'data.json');
@@ -470,8 +470,6 @@ module.exports = {
   REQUIRED_COMMUNITY_PLUGINS,
   B1_SAFE_APP_SETTINGS,
   loadPluginsConfig,
-  resolvePlugins,
-  seedPlugin,
   deployLinterRules,
   deployVaultConfig,
 };

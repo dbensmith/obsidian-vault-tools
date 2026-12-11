@@ -9,6 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const sharedFs = require('./fs.cjs');
 const { parseSecretsTemplate } = require('./secrets.cjs');
+const { AGENT_HOOK_SCRIPT } = require('./config.cjs');
 
 const FAKE_LINTER_DIR = path.join(__dirname, '..', 'obsidian-linter', 'fixtures', 'fake-linter');
 const FAKE_NODE = process.platform === 'win32'
@@ -46,7 +47,7 @@ function fakeHomeOpts(home, extra = {}) {
   return {
     homedir: home,
     nodePath: FAKE_NODE,
-    scriptPath: path.join(__dirname, '..', 'hooks', 'agent-hook.cjs'),
+    scriptPath: AGENT_HOOK_SCRIPT,
     existsSync: () => true,
     ...extra,
   };
@@ -104,6 +105,26 @@ function installFakeLinter(vaultDir, opts = {}) {
     opts.mutateData(data);
     fs.writeFileSync(path.join(pluginDir, 'data.json'), JSON.stringify(data, null, 2), 'utf8');
   }
+  return pluginDir;
+}
+
+// Seed a fake linter whose runLinterFile throws for one named vault-relative
+// file (the broken-YAML subprocess test shape): installs the fake fixture,
+// then patches its runLinterFile to throw `message` when file.path matches
+// `file` exactly. opts: { file = 'Broken.md', message, fixtureDir }.
+// Returns the plugin dir.
+function installThrowingLinter(vaultDir, opts = {}) {
+  const throwFor = opts.file !== undefined ? String(opts.file) : 'Broken.md';
+  const message = opts.message !== undefined ? String(opts.message) : 'YAML parse error: unexpected token';
+  const pluginDir = installFakeLinter(vaultDir, { fixtureDir: opts.fixtureDir });
+  const mainJs = path.join(pluginDir, 'main.js');
+  const src = fs.readFileSync(mainJs, 'utf8');
+  const needle = 'async runLinterFile(file) {';
+  if (!src.includes(needle)) {
+    throw new Error(`installThrowingLinter: fake linter fixture has no runLinterFile to patch (${mainJs})`);
+  }
+  const guard = `${needle}\n    if (file.path === ${JSON.stringify(throwFor)}) throw new Error(${JSON.stringify(message)});`;
+  fs.writeFileSync(mainJs, src.replace(needle, guard), 'utf8');
   return pluginDir;
 }
 
@@ -205,6 +226,7 @@ module.exports = {
   writeNote,
   makeVault,
   installFakeLinter,
+  installThrowingLinter,
   recordingRun,
   fakeRunBatch,
   collectLogs,

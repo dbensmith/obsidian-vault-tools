@@ -10,7 +10,8 @@ const {
   tmpDir, cleanupDir, installFakeLinter, writeNote,
 } = require('../lib/test-helpers.cjs');
 const configLib = require('../lib/config.cjs');
-const { collectTargetFiles, extractHookFilePaths } = require('./lint-shared.cjs');
+const { collectTargetFiles } = require('../lib/vault-files.cjs');
+const { extractHookFilePaths } = require('../lib/hook-payload.cjs');
 const { formatTimestampsWithLinter } = require('./lint.cjs');
 
 const LINT_CJS = path.join(__dirname, 'lint.cjs');

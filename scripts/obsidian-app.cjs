@@ -34,8 +34,6 @@ function getObsidianJsonPath(opts = {}) {
     env,
     platform: opts.platform || process.platform,
     homedir: opts.homedir,
-    homeDir: opts.homeDir,
-    home: opts.home,
   }), 'obsidian.json');
 }
 
@@ -82,8 +80,6 @@ function findOnPath(name, opts, platform, env, exists) {
     env,
     platform,
     homedir: opts.homedir,
-    homeDir: opts.homeDir,
-    home: opts.home,
     existsSync: exists,
     spawnSync: opts.spawnSync,
     misePath: null,
@@ -487,8 +483,6 @@ module.exports = {
   evalInVault,
   minimizeObsidianWindowsWin32,
   launchObsidianMinimized,
-  minimizeObsidianWindows,
   ensureObsidianRunning,
-  openVaultUriRaw,
   openVaultMinimized,
 };

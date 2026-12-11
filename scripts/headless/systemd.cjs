@@ -134,11 +134,11 @@ function resolvedUnitPaths(opts = {}) {
   return {
     nodePath: requireAbsolute(nodePath, 'nodePath'),
     scriptPath: requireAbsolute(
-      opts.scriptPath || path.join(REPO_ROOT, 'scripts', 'headless', 'lint-then-sync.cjs'),
+      opts.scriptPath || configLib.LINT_THEN_SYNC_SCRIPT,
       'scriptPath',
     ),
     workingDirectory: requireAbsolute(
-      opts.workingDirectory || opts.repoRoot || REPO_ROOT,
+      opts.workingDirectory || REPO_ROOT,
       'workingDirectory',
     ),
   };
@@ -377,20 +377,12 @@ function ensureSystemdTimer(opts = {}) {
 }
 
 module.exports = {
-  SYSTEMD_TEMPLATE_DIR,
-  SERVICE_UNIT,
-  TIMER_UNIT,
-  DEFAULT_SYNC_INTERVAL,
   resolveSyncInterval,
   quoteSystemdArg,
-  substitutePlaceholders,
   renderUnits,
   renderServiceUnit,
   renderTimerUnit,
   systemdUserDir,
-  isSystemdRunning,
-  lingerUser,
-  lingerCommandFor,
   checkLinger,
   ensureSystemdTimer,
 };

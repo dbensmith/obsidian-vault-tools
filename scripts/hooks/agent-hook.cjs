@@ -65,7 +65,7 @@ function parseArgs(argv = process.argv.slice(2)) {
 // ---------------------------------------------------------------------------
 function defaultRunLint({ vaultDir, filePaths = [], sweep = false, env, harness } = {}) {
   const { spawn } = require('node:child_process');
-  const script = path.join(__dirname, '..', 'obsidian-linter', 'obsidian-lint.cjs');
+  const script = configLib.OBSIDIAN_LINT_SCRIPT;
   const args = sweep
     ? ['--hook', '--sweep', '--vault', vaultDir]
     : ['--vault', vaultDir, '--quiet', ...filePaths];
@@ -266,5 +266,4 @@ module.exports = {
   parseArgs,
   normalizePayload,
   runHook,
-  main,
 };

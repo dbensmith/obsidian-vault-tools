@@ -20,15 +20,11 @@
 // Running this file with --checker manually just checks the current
 // environment and prints names only.
 const fs = require('node:fs');
-const { SECRETS_TEMPLATE_FILE, LOCAL_CONFIG_FILE } = require('./lib/config.cjs');
+const { SECRETS_TEMPLATE_FILE, LOCAL_CONFIG_FILE, OP_INSTALL_URL } = require('./lib/config.cjs');
 const fsLib = require('./lib/fs.cjs');
 const cliLib = require('./lib/cli.cjs');
 const secretsLib = require('./lib/secrets.cjs');
 const { collect } = require('./lib/secrets-batch-helper.cjs');
-
-// TODO(lib): single-source the 1Password CLI install URL (also a literal in
-// config-init.cjs and both bootstrap scripts) once lib/config.cjs is unfrozen.
-const OP_INSTALL_URL = 'https://developer.1password.com/docs/cli/get-started/';
 
 function usage() {
   return [
@@ -158,9 +154,7 @@ if (require.main === module) {
 }
 
 module.exports = {
-  usage,
   checkNames,
   runChecker,
   runConfigCheck,
-  main,
 };

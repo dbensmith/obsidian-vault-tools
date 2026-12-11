@@ -11,21 +11,35 @@ const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const CONFIG_DIR = path.join(REPO_ROOT, 'config');
-const CONFIG_FILE = path.join(CONFIG_DIR, 'sync.config.json');
 const LOCAL_CONFIG_FILE = path.join(CONFIG_DIR, 'sync.config.local.json');
-const LOCAL_CONFIG_EXAMPLE_FILE = path.join(CONFIG_DIR, 'sync.config.local.example.json');
 const CANONICAL_RULES_DATA = path.join(REPO_ROOT, 'rules', 'obsidian-linter', 'data.json');
 const SECRETS_TEMPLATE_FILE = path.join(CONFIG_DIR, 'secrets.env.tpl');
+const OP_INSTALL_URL = 'https://developer.1password.com/docs/cli/get-started/';
+const LINTER_PLUGIN_ID = 'obsidian-linter';
+
+// Entry-point script paths inside this repo, single-sourced for the hooks
+// writers, the agent hook, setup and the systemd renderer (Bootstrap
+// scripts predate mise/Node and cannot import this module; their copy of
+// OP_INSTALL_URL stays a literal by necessity).
+const AGENT_HOOK_SCRIPT = path.join(REPO_ROOT, 'scripts', 'hooks', 'agent-hook.cjs');
+const OBSIDIAN_LINT_SCRIPT = path.join(REPO_ROOT, 'scripts', 'obsidian-linter', 'obsidian-lint.cjs');
+const LINTER_HEADLESS_SCRIPT = path.join(REPO_ROOT, 'scripts', 'obsidian-linter', 'lint.cjs');
+const LINT_THEN_SYNC_SCRIPT = path.join(REPO_ROOT, 'scripts', 'headless', 'lint-then-sync.cjs');
+const SCRIPT_PATHS = Object.freeze({
+  agentHook: AGENT_HOOK_SCRIPT,
+  obsidianLint: OBSIDIAN_LINT_SCRIPT,
+  linterHeadless: LINTER_HEADLESS_SCRIPT,
+  lintThenSync: LINT_THEN_SYNC_SCRIPT,
+});
 
 const NO_VAULTS_MESSAGE =
   'No vaults configured. Copy config/sync.config.local.example.json to ' +
   'config/sync.config.local.json and list your vaults there (folder and remoteVault).';
 
+// The one home-directory option key is `homedir` (a string, or a function
+// returning one). No aliases.
 function homeDirOf(opts = {}) {
-  // Superset variant (writers/systemd copies): `home` accepted as well.
-  const h = opts.homedir !== undefined ? opts.homedir
-    : (opts.homeDir !== undefined ? opts.homeDir
-      : (opts.home !== undefined ? opts.home : os.homedir()));
+  const h = opts.homedir !== undefined ? opts.homedir : os.homedir();
   return typeof h === 'function' ? h() : h;
 }
 
@@ -33,7 +47,7 @@ function homeDirOf(opts = {}) {
 // platform: Windows %APPDATA%/obsidian, macOS ~/Library/Application
 // Support/obsidian, Linux $XDG_CONFIG_HOME/obsidian or ~/.config/obsidian.
 // Env values that are blank after trimming fall back to the defaults.
-// opts: { env, platform, homedir/homeDir/home }.
+// opts: { env, platform, homedir }.
 function appConfigDir(opts = {}) {
   const env = opts.env || process.env;
   const platform = opts.platform || process.platform;
@@ -59,7 +73,6 @@ function expandHome(p, opts = {}) {
   }
   return s;
 }
-const expandTilde = expandHome;
 
 // Path with OS separators replaced by '/': vault-relative display/compare
 // strings (the split(path.sep).join('/') idiom, CORE-7). Literal backslashes
@@ -110,8 +123,8 @@ function resolveVaultPath(v, rootPath, opts = {}) {
 
 function loadConfig(opts = {}) {
   const repoRoot = opts.repoRoot || REPO_ROOT;
-  const configFile = opts.configFile || opts.trackedConfigFile || path.join(repoRoot, 'config', 'sync.config.json');
-  const localConfigFile = opts.localConfigFile || opts.localFile || path.join(repoRoot, 'config', 'sync.config.local.json');
+  const configFile = opts.configFile || path.join(repoRoot, 'config', 'sync.config.json');
+  const localConfigFile = opts.localConfigFile || path.join(repoRoot, 'config', 'sync.config.local.json');
 
   let tracked;
   if (opts.tracked && typeof opts.tracked === 'object') {
@@ -139,7 +152,7 @@ function loadConfig(opts = {}) {
   }
 
   const merged = mergeConfig(tracked, local);
-  const rootPath = resolveRootPath(merged.root, { repoRoot, homedir: opts.homedir, homeDir: opts.homeDir, home: opts.home });
+  const rootPath = resolveRootPath(merged.root, { repoRoot, homedir: opts.homedir });
   const hostname = opts.hostname || os.hostname();
   const deviceName = String(merged.deviceName || '{hostname} (headless)').replace(/\{hostname\}/g, hostname);
   const defaults = merged.defaults || {};
@@ -167,6 +180,32 @@ function loadConfig(opts = {}) {
   };
 }
 
+// Never-throw loadConfig for the linters (whose adhoc --vault /
+// OBSIDIAN_VAULT operation must survive a broken synced config): any
+// failure (unreadable tracked config, malformed local config) yields the
+// defaults stub built the same way loadConfig builds its defaults, with
+// {hostname} substituted.
+function loadConfigSafe(opts = {}) {
+  try {
+    return loadConfig(opts);
+  } catch {
+    const repoRoot = opts.repoRoot || REPO_ROOT;
+    const hostname = opts.hostname || os.hostname();
+    return {
+      repoRoot,
+      root: '~/Obsidian',
+      rootPath: resolveRootPath('~/Obsidian', { repoRoot, homedir: opts.homedir }),
+      role: 'auto',
+      deviceName: `${hostname} (headless)`,
+      defaults: {},
+      vaults: [],
+      configFile: opts.configFile || path.join(repoRoot, 'config', 'sync.config.json'),
+      localConfigFile: opts.localConfigFile || path.join(repoRoot, 'config', 'sync.config.local.json'),
+      localConfigPresent: false,
+    };
+  }
+}
+
 function hasVaults(cfg) {
   return Boolean(cfg && Array.isArray(cfg.vaults) && cfg.vaults.length > 0);
 }
@@ -175,7 +214,15 @@ function requireVaults(cfg) {
   if (!hasVaults(cfg)) throw new Error(NO_VAULTS_MESSAGE);
   return cfg;
 }
-const assertVaultsConfigured = requireVaults;
+
+// Stable per-vault key (state files, lock names): folder first, then the
+// remote vault name, then the path basename. '' when the vault has none.
+function vaultKey(vault) {
+  if (!vault || typeof vault !== 'object') return '';
+  return vault.folder || vault.remoteVault
+    || (vault.path ? path.basename(String(vault.path)) : '')
+    || '';
+}
 
 // Comparison key for a path: resolved, and case-folded on Windows.
 function pathKey(p) {
@@ -379,25 +426,27 @@ function resolveVaultDir(vaultArg, cfg = null, opts = {}) {
 
 module.exports = {
   REPO_ROOT,
-  CONFIG_DIR,
-  CONFIG_FILE,
   LOCAL_CONFIG_FILE,
-  LOCAL_CONFIG_EXAMPLE_FILE,
   CANONICAL_RULES_DATA,
-  CANONICAL_RULES_PATH: CANONICAL_RULES_DATA,
   SECRETS_TEMPLATE_FILE,
+  OP_INSTALL_URL,
+  LINTER_PLUGIN_ID,
+  AGENT_HOOK_SCRIPT,
+  OBSIDIAN_LINT_SCRIPT,
+  LINTER_HEADLESS_SCRIPT,
+  LINT_THEN_SYNC_SCRIPT,
+  SCRIPT_PATHS,
   NO_VAULTS_MESSAGE,
   homeDirOf,
   appConfigDir,
   toPosixPath,
   expandHome,
-  expandTilde,
   resolveRootPath,
   mergeConfig,
   loadConfig,
-  hasVaults,
+  loadConfigSafe,
   requireVaults,
-  assertVaultsConfigured,
+  vaultKey,
   vaultPaths,
   loadVaultPaths,
   loadHookVaultPaths,

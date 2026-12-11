@@ -165,12 +165,13 @@ describe('vault helpers', () => {
 describe('homeDirOf / appConfigDir (wave-1 additions)', () => {
   const cfgLib = require('./config.cjs');
 
-  it('homeDirOf accepts homedir, homeDir, home, and functions', () => {
+  it('homeDirOf accepts only homedir (string or function), never homeDir/home aliases', () => {
+    const os = require('node:os');
     assert.equal(cfgLib.homeDirOf({ homedir: '/home/user' }), '/home/user');
-    assert.equal(cfgLib.homeDirOf({ homeDir: '/home/user' }), '/home/user');
-    assert.equal(cfgLib.homeDirOf({ home: '/home/user' }), '/home/user');
     assert.equal(cfgLib.homeDirOf({ homedir: () => '/home/user' }), '/home/user');
-    assert.equal(cfgLib.homeDirOf({ homedir: '/first', home: '/second' }), '/first');
+    assert.equal(cfgLib.homeDirOf({}), os.homedir());
+    assert.equal(cfgLib.homeDirOf({ homeDir: '/home/user' }), os.homedir(), 'homeDir is not an alias');
+    assert.equal(cfgLib.homeDirOf({ home: '/home/user' }), os.homedir(), 'home is not an alias');
   });
 
   it('toPosixPath joins segments with forward slashes', () => {
@@ -199,6 +200,63 @@ describe('homeDirOf / appConfigDir (wave-1 additions)', () => {
       cfgLib.appConfigDir({ platform: 'linux', env: { XDG_CONFIG_HOME: '  ' }, homedir: '/home/user' }),
       '/home/user/.config/obsidian',
     );
+  });
+});
+
+describe('loadConfigSafe / vaultKey / script constants (wave-3 additions)', () => {
+  const cfgLib = require('./config.cjs');
+
+  it('loadConfigSafe returns the loaded config when readable', async () => {
+    const { withTmpDir } = require('./test-helpers.cjs');
+    await withTmpDir('config-safe-', (root) => {
+      const cfg = cfgLib.loadConfigSafe({
+        configFile: path.join(root, 'tracked.json'),
+        localConfigFile: path.join(root, 'local.json'),
+        tracked: { vaults: [{ folder: 'Notes' }] },
+        local: null,
+        homedir: '/home/user',
+        hostname: 'test-host',
+        repoRoot: root,
+      });
+      assert.equal(cfg.vaults[0].folder, 'Notes');
+    });
+  });
+
+  it('loadConfigSafe never throws: a bad config yields the defaults stub with hostname substituted', async () => {
+    const { withTmpDir } = require('./test-helpers.cjs');
+    await withTmpDir('config-safe-', (root) => {
+      const cfg = cfgLib.loadConfigSafe({
+        configFile: path.join(root, 'missing-tracked.json'),
+        localConfigFile: path.join(root, 'missing-local.json'),
+        homedir: '/home/user',
+        hostname: 'test-host',
+        repoRoot: root,
+      });
+      assert.deepEqual(cfg.vaults, []);
+      assert.deepEqual(cfg.defaults, {});
+      assert.equal(cfg.deviceName, 'test-host (headless)');
+      assert.equal(cfg.localConfigPresent, false);
+      assert.ok(cfg.rootPath.endsWith(path.join('home', 'user', 'Obsidian')) || cfg.rootPath.includes('Obsidian'));
+    });
+  });
+
+  it('vaultKey prefers folder, then remoteVault, then the path basename', () => {
+    assert.equal(cfgLib.vaultKey({ folder: 'Notes', remoteVault: 'Remote', path: '/x/Other' }), 'Notes');
+    assert.equal(cfgLib.vaultKey({ remoteVault: 'Remote', path: '/x/Other' }), 'Remote');
+    assert.equal(cfgLib.vaultKey({ path: '/x/Other' }), path.basename('/x/Other'));
+    assert.equal(cfgLib.vaultKey({}), '');
+    assert.equal(cfgLib.vaultKey(null), '');
+  });
+
+  it('single-sources the 1Password install URL, plugin id, and script paths', () => {
+    assert.equal(cfgLib.OP_INSTALL_URL, 'https://developer.1password.com/docs/cli/get-started/');
+    assert.equal(cfgLib.LINTER_PLUGIN_ID, 'obsidian-linter');
+    assert.ok(Object.isFrozen(cfgLib.SCRIPT_PATHS));
+    assert.equal(cfgLib.SCRIPT_PATHS.agentHook, cfgLib.AGENT_HOOK_SCRIPT);
+    assert.ok(cfgLib.SCRIPT_PATHS.agentHook.endsWith(path.join('scripts', 'hooks', 'agent-hook.cjs')));
+    assert.ok(cfgLib.SCRIPT_PATHS.obsidianLint.endsWith(path.join('scripts', 'obsidian-linter', 'obsidian-lint.cjs')));
+    assert.ok(cfgLib.SCRIPT_PATHS.linterHeadless.endsWith(path.join('scripts', 'obsidian-linter', 'lint.cjs')));
+    assert.ok(cfgLib.SCRIPT_PATHS.lintThenSync.endsWith(path.join('scripts', 'headless', 'lint-then-sync.cjs')));
   });
 });
 

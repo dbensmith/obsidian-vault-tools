@@ -123,8 +123,35 @@ function extractHookFilePath(payload) {
   return normalizePayload(payload, 'claude', 'post-edit').filePaths[0];
 }
 
+// All file paths of a (Claude-shaped) payload, for the linters' --hook
+// mode. normalizePayload's claude branch picks one view (tool_input over
+// toolInput, first non-empty field, direct filePaths only as a fallback),
+// so a payload carrying distinct paths under both tool_input and
+// toolInput — or direct filePaths alongside tool_input — needs the views
+// merged here: the claude view, the swapped-toolInput view when both keys
+// are present, then the direct filePaths. Order is first-seen; duplicates
+// collapse. normalizePayload and extractHookFilePath are unchanged.
+function extractHookFilePaths(payload) {
+  const p = asObject(payload);
+  const out = [];
+  const addAll = (list) => {
+    for (const v of list || []) {
+      const s = String(v).trim();
+      if (s && !out.includes(s)) out.push(s);
+    }
+  };
+  addAll(normalizePayload(p, 'claude', 'post-edit').filePaths);
+  if (p.tool_input && p.toolInput) {
+    addAll(normalizePayload({ ...p, tool_input: p.toolInput }, 'claude', 'post-edit').filePaths);
+  }
+  const direct = Array.isArray(p.filePaths) ? p.filePaths : (p.filePaths ? [p.filePaths] : []);
+  addAll(direct);
+  return out;
+}
+
 module.exports = {
   normalizePayload,
   cwdFrom,
   extractHookFilePath,
+  extractHookFilePaths,
 };

@@ -78,8 +78,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  usage,
   collectCjsFiles,
   runCheck,
-  main,
 };

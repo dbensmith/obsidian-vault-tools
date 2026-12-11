@@ -13,14 +13,11 @@ const secretsLib = require('../lib/secrets.cjs');
 const processLib = require('../lib/process.cjs');
 
 const REPO_ROOT = configLib.REPO_ROOT;
-const CONFIG_FILE = configLib.CONFIG_FILE;
-const LOCAL_CONFIG_FILE = configLib.LOCAL_CONFIG_FILE;
 
 // Per-machine state, outside every vault (never synced).
 const BASE = process.platform === 'win32'
   ? path.join(process.env.LOCALAPPDATA || path.join(configLib.homeDirOf({}), 'AppData', 'Local'), 'obsidian-sync-watchdog')
   : path.join(process.env.XDG_STATE_HOME || path.join(configLib.homeDirOf({}), '.local', 'state'), 'obsidian-sync-watchdog');
-const LOCAL = path.join(BASE, 'local.json');
 
 // Config with resolved paths: each vault gets `path` (absolute) and merged `sync` settings.
 function loadConfig(opts = {}) {
@@ -115,16 +112,10 @@ function obLogin(cfg, deps = {}) {
 }
 
 module.exports = {
-  REPO_ROOT,
   BASE,
-  LOCAL,
-  CONFIG_FILE,
-  LOCAL_CONFIG_FILE,
   loadConfig,
   resolveMachineRole,
   run,
-  LOGIN_SECRET_NAMES,
-  isMfaError,
   obAccountCheck,
   obLinked,
   obLogin,

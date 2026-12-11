@@ -25,6 +25,18 @@ describe('parseArgs', () => {
     assert.equal(parseArgs(['--help'], spec).flags.help, true);
   });
 
+  it('accumulates multi-value flags in order (multis), defaulting to []', () => {
+    const multiSpec = { multis: ['--harness'] };
+    assert.deepEqual(parseArgs([], multiSpec).values, { harness: [] });
+    assert.deepEqual(
+      parseArgs(['--harness', 'claude', '--harness=agy,opencode', '--harness', 'claude'], multiSpec).values.harness,
+      ['claude', 'agy,opencode', 'claude'],
+      'occurrences accumulate verbatim, in order, duplicates kept (list parsing is the caller\'s)',
+    );
+    assert.throws(() => parseArgs(['--harness'], multiSpec), /--harness requires a value/);
+    assert.throws(() => parseArgs(['--harness='], multiSpec), /--harness requires a value/);
+  });
+
   it('accepts dash-less spec entries', () => {
     const got = parseArgs(['--dry-run'], { booleans: ['dry-run'] });
     assert.equal(got.flags.dryRun, true);
