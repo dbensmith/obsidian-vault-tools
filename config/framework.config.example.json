@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "enforce": "report",
+  "statusField": "status",
+  "statuses": ["captured", "investigating", "unproven", "proven", "archived", "superseded"],
+  "folders": {
+    "investigations": { "type": "Investigation", "statuses": ["captured", "investigating", "archived", "superseded"] },
+    "tutorials": { "type": "Tutorial", "statuses": ["unproven", "proven", "superseded"] },
+    "how-to-guides": { "type": "How-to guide", "statuses": ["unproven", "proven", "superseded"] },
+    "reference": { "type": "Reference", "statuses": ["unproven", "proven", "superseded"] },
+    "explanations": { "type": "Explanation", "statuses": ["unproven", "proven", "superseded"] }
+  },
+  "ignore": ["**/index.md"],
+  "fields": {
+    "outcome": { "values": ["resolved", "mitigated", "unresolved", "wontfix"] },
+    "last_verified": { "format": "date" },
+    "superseded_by": { "link": true },
+    "supersedes": { "link": true }
+  },
+  "rules": [
+    { "when": { "status": "proven" }, "requireFields": ["last_verified"] },
+    { "when": { "status": "superseded" }, "requireFields": ["superseded_by"] },
+    {
+      "when": { "folder": "investigations", "status": "archived" },
+      "requireFields": ["outcome"],
+      "requireSections": ["Closure", "Promotes to"]
+    }
+  ],
+  "stale": [
+    { "when": { "status": "investigating" }, "field": "updated", "days": 30 },
+    { "when": { "status": "proven" }, "field": "last_verified", "days": 365 }
+  ]
+}
