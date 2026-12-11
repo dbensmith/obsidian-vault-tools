@@ -112,12 +112,15 @@ function loadConfig(opts = {}) {
   const hostname = opts.hostname || os.hostname();
   const deviceName = String(merged.deviceName || '{hostname} (headless)').replace(/\{hostname\}/g, hostname);
   const defaults = merged.defaults || {};
-  const vaults = (Array.isArray(merged.vaults) ? merged.vaults : []).map((v) => ({
-    ...v,
-    folder: v.folder || (v.path ? path.basename(v.path) : ''),
-    path: resolveVaultPath(v, rootPath, opts),
-    sync: { ...defaults, ...(v.sync || {}) },
-  }));
+  const vaults = (Array.isArray(merged.vaults) ? merged.vaults : [])
+    .map((v) => (typeof v === 'string' ? { folder: v } : v))
+    .filter((v) => v && typeof v === 'object' && (v.folder || v.path))
+    .map((v) => ({
+      ...v,
+      folder: v.folder || (v.path ? path.basename(v.path) : ''),
+      path: resolveVaultPath(v, rootPath, opts),
+      sync: { ...defaults, ...(v.sync || {}) },
+    }));
 
   return {
     ...merged,
@@ -143,8 +146,59 @@ function requireVaults(cfg) {
 }
 const assertVaultsConfigured = requireVaults;
 
-function vaultPaths(cfg) {
-  return hasVaults(cfg) ? cfg.vaults.map((v) => v.path) : [];
+// Comparison key for a path: resolved, and case-folded on Windows.
+function pathKey(p) {
+  const resolved = path.resolve(String(p));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathInside(childPath, parentDir) {
+  const rel = path.relative(pathKey(parentDir), pathKey(childPath));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+// The vault (from a list of vault paths) that contains targetPath, longest
+// match first so nested vaults resolve to the innermost one; null if none.
+function findVaultForPath(targetPath, vaults = []) {
+  if (!targetPath) return null;
+  const sorted = vaults.filter(Boolean).map((v) => path.resolve(String(v)))
+    .sort((a, b) => b.length - a.length);
+  return sorted.find((v) => isPathInside(targetPath, v)) || null;
+}
+
+// The configured vault whose folder, remoteVault or path basename matches
+// name (case-insensitive); null if none.
+function findVaultByName(cfg, name) {
+  if (!name || !hasVaults(cfg)) return null;
+  const wanted = String(name).toLowerCase();
+  return cfg.vaults.find((v) => [v.folder, v.remoteVault, v.path && path.basename(v.path)]
+    .some((n) => n && String(n).toLowerCase() === wanted)) || null;
+}
+
+// Paths of every configured vault, plus scratch vaults listed in
+// OBSIDIAN_LINT_EXTRA_VAULTS (path-delimiter separated). Deduplicated.
+function vaultPaths(cfg, opts = {}) {
+  const env = opts.env || process.env;
+  const out = [];
+  const seen = new Set();
+  const add = (p) => {
+    const key = pathKey(p);
+    if (!seen.has(key)) { seen.add(key); out.push(path.resolve(p)); }
+  };
+  if (hasVaults(cfg)) cfg.vaults.forEach((v) => add(v.path));
+  const extra = typeof env.OBSIDIAN_LINT_EXTRA_VAULTS === 'string' ? env.OBSIDIAN_LINT_EXTRA_VAULTS : '';
+  for (const entry of extra.split(path.delimiter)) {
+    if (entry.trim()) add(expandHome(entry.trim(), opts));
+  }
+  return out;
+}
+
+// vaultPaths() for callers that must never throw (agent hooks, the linter):
+// an unreadable config yields only the extra vaults.
+function loadVaultPaths(opts = {}) {
+  let cfg = null;
+  try { cfg = loadConfig(opts); } catch { cfg = null; }
+  return vaultPaths(cfg, opts);
 }
 
 module.exports = {
@@ -165,4 +219,9 @@ module.exports = {
   requireVaults,
   assertVaultsConfigured,
   vaultPaths,
+  loadVaultPaths,
+  pathKey,
+  isPathInside,
+  findVaultForPath,
+  findVaultByName,
 };

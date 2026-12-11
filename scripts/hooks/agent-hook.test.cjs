@@ -108,7 +108,7 @@ describe('agent-hook vault loading (plain fs)', () => {
         vaults: [{ folder: 'Notes', remoteVault: 'Notes' }],
       }), 'utf8');
       const extra = path.join(repo, 'extra-vault');
-      const paths = agentHook.loadVaultPathsFast({
+      const paths = agentHook.loadVaultPaths({
         repoRoot: repo,
         homedir: home,
         env: { OBSIDIAN_LINT_EXTRA_VAULTS: extra },

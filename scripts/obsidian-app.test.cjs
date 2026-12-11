@@ -154,12 +154,12 @@ test('ensureObsidianRunning launches minimized before calling CLI, then minimize
 
 test('openVaultMinimized skips obsidian://open when vault already responds to CLI eval', () => {
   let uriFired = false;
-  const res = obsApp.openVaultMinimized(path.resolve('C:\\TestVaults\\Personal'), {
+  const res = obsApp.openVaultMinimized(path.resolve('C:\\TestVaults\\Notes'), {
     cliPath: 'C:\\Fake\\Obsidian.com',
     isRunning: () => true,
     runCli: (_cli, args) => {
       if (args[0] === 'version') return { status: 0, stdout: '1.15.1', stderr: '', out: '1.15.1' };
-      return { status: 0, stdout: '=> Personal', stderr: '', out: '=> Personal' };
+      return { status: 0, stdout: '=> Notes', stderr: '', out: '=> Notes' };
     },
     openVault: () => {
       uriFired = true;
@@ -175,7 +175,7 @@ test('openVaultMinimized launches Obsidian minimized before obsidian://open and 
   const events = [];
   let running = false;
   let vaultOpen = false;
-  const res = obsApp.openVaultMinimized(path.resolve('C:\\TestVaults\\Shared'), {
+  const res = obsApp.openVaultMinimized(path.resolve('C:\\TestVaults\\Work'), {
     cliPath: 'C:\\Fake\\Obsidian.com',
     obsExe: 'C:\\Fake\\Obsidian.exe',
     isRunning: () => running,
@@ -198,7 +198,7 @@ test('openVaultMinimized launches Obsidian minimized before obsidian://open and 
         // Real Obsidian.com behavior: exits 0 with Error text when vault is not open
         return { status: 0, stdout: 'Error: Command "eval" not found.', stderr: '', out: 'Error: Command "eval" not found.' };
       }
-      return { status: 0, stdout: '=> Shared', stderr: '', out: '=> Shared' };
+      return { status: 0, stdout: '=> Work', stderr: '', out: '=> Work' };
     },
     openVault: () => {
       assert.equal(running, true, 'Obsidian must be launched minimized before obsidian://open');

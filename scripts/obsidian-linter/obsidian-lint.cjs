@@ -114,15 +114,7 @@ function vaultPathOf(v, cfg = {}) {
 }
 
 function vaultForPath(candidate, cfg) {
-  if (!candidate) return null;
-  const abs = path.resolve(candidate);
-  const entries = (cfg.vaults || []).map((v) => vaultPathOf(v, cfg)).filter(Boolean);
-  const sorted = entries.sort((a, b) => b.length - a.length);
-  for (const root of sorted) {
-    const rel = path.relative(root, abs);
-    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) return root;
-  }
-  return null;
+  return configLib.findVaultForPath(candidate, (cfg.vaults || []).map((v) => vaultPathOf(v, cfg)));
 }
 
 // Resolution order: --vault (path or configured folder/remote name), then
@@ -130,12 +122,7 @@ function vaultForPath(candidate, cfg) {
 // then the one containing opts.cwd. Returns null when none matches.
 function resolveVaultDir(vaultArg, cfg = loadSyncConfig(), opts = {}) {
   if (vaultArg) {
-    const wanted = String(vaultArg).toLowerCase();
-    const byName = (cfg.vaults || []).find((v) =>
-      String(v.folder || '').toLowerCase() === wanted ||
-      String(v.remoteVault || '').toLowerCase() === wanted ||
-      path.basename(String(v.path || '')).toLowerCase() === wanted
-    );
+    const byName = configLib.findVaultByName(cfg, vaultArg);
     if (byName) return vaultPathOf(byName, cfg);
     return path.resolve(configLib.expandHome(vaultArg));
   }

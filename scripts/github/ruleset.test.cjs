@@ -119,7 +119,7 @@ test('bundled main.json is the intended policy for the default branch', () => {
   assert.equal(RENOVATE_APP_ID, 2740);
   assert.deepEqual(desired.bypass_actors, [
     { actor_id: 2740, actor_type: 'Integration', bypass_mode: 'always' },
-    { actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'pull_request' },
+    { actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' },
   ]);
 
   assert.deepEqual(

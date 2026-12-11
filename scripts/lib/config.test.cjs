@@ -108,3 +108,56 @@ describe('requireVaults', () => {
     assert.doesNotThrow(() => requireVaults({ vaults: [{ folder: 'Notes' }] }));
   });
 });
+
+describe('vault helpers', () => {
+  const lib = require('./config.cjs');
+  const root = path.resolve(os.tmpdir(), 'ovt-vaults');
+  const cfg = {
+    vaults: [
+      { folder: 'Notes', remoteVault: 'Notes Remote', path: path.join(root, 'Notes') },
+      { folder: 'Work', remoteVault: 'Work', path: path.join(root, 'Work') },
+      { folder: 'Inner', remoteVault: 'Inner', path: path.join(root, 'Work', 'Inner') },
+    ],
+  };
+
+  it('vaultPaths lists every configured vault plus deduplicated extras', () => {
+    const extra = path.join(root, 'Scratch');
+    const env = { OBSIDIAN_LINT_EXTRA_VAULTS: [extra, path.join(root, 'Notes')].join(path.delimiter) };
+    assert.deepEqual(lib.vaultPaths(cfg, { env }), [...cfg.vaults.map((v) => v.path), extra]);
+    assert.deepEqual(lib.vaultPaths(null, { env: {} }), []);
+  });
+
+  it('findVaultForPath picks the innermost vault and ignores look-alike siblings', () => {
+    const paths = lib.vaultPaths(cfg, { env: {} });
+    assert.equal(lib.findVaultForPath(path.join(root, 'Work', 'Inner', 'a.md'), paths), path.join(root, 'Work', 'Inner'));
+    assert.equal(lib.findVaultForPath(path.join(root, 'Work', 'a.md'), paths), path.join(root, 'Work'));
+    assert.equal(lib.findVaultForPath(path.join(root, 'Workshop', 'a.md'), paths), null);
+    assert.equal(lib.findVaultForPath(path.join(root, 'Notes', '..notes', 'a.md'), paths), path.join(root, 'Notes'));
+    assert.equal(lib.findVaultForPath(null, paths), null);
+  });
+
+  it('findVaultForPath ignores case on Windows only', () => {
+    const upper = path.join(root.toUpperCase(), 'NOTES', 'a.md');
+    const expected = process.platform === 'win32' ? path.join(root, 'Notes') : null;
+    assert.equal(lib.findVaultForPath(upper, lib.vaultPaths(cfg, { env: {} })), expected);
+  });
+
+  it('findVaultByName matches folder, remote name or path basename, case-insensitively', () => {
+    assert.equal(lib.findVaultByName(cfg, 'notes').folder, 'Notes');
+    assert.equal(lib.findVaultByName(cfg, 'NOTES REMOTE').folder, 'Notes');
+    assert.equal(lib.findVaultByName(cfg, 'inner').folder, 'Inner');
+    assert.equal(lib.findVaultByName(cfg, 'missing'), null);
+    assert.equal(lib.findVaultByName({ vaults: [] }, 'Notes'), null);
+  });
+
+  it('loadConfig accepts any number of vaults, including bare folder strings', () => {
+    const many = Array.from({ length: 7 }, (_, i) => (i % 2 ? `Vault${i}` : { folder: `Vault${i}` }));
+    const loaded = loadConfig({ tracked: { root: root, vaults: [] }, local: { vaults: many } });
+    assert.equal(loaded.vaults.length, 7);
+    assert.deepEqual(loaded.vaults.map((v) => v.path), many.map((_, i) => path.join(root, `Vault${i}`)));
+  });
+
+  it('loadVaultPaths never throws on an unreadable config', () => {
+    assert.deepEqual(lib.loadVaultPaths({ configFile: path.join(root, 'missing.json'), env: {} }), []);
+  });
+});

@@ -37,8 +37,8 @@
 //     `bypass_mode: "always"` so Renovate's branch automerge can fast-forward
 //     `main` after its branch passed CI, with no PR.
 //   - Repository admins: actor_id 5 with actor_type `RepositoryRole` and
-//     `bypass_mode: "pull_request"` (admins may merge their own PRs but
-//     cannot push to `main` directly). The REST reference requires an
+//     `bypass_mode: "always"` (admins may push to `main` directly; everyone
+//     else needs a PR that passes CI). The REST reference requires an
 //     `actor_id` for RepositoryRole but does not enumerate the role IDs;
 //     admin -> 5 follows the Terraform GitHub provider's
 //     `github_repository_ruleset` documentation ("maintain -> 2, write -> 4,

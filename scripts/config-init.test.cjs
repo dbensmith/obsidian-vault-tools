@@ -15,13 +15,13 @@ const ref = (vaultId, itemId, field) => `${'op'}://${vaultId}/${itemId}/${field}
 const accountItem = {
   id: 'acctitemfake001',
   title: 'Obsidian account',
-  vault: { id: 'vaultfake001', name: 'Personal' },
+  vault: { id: 'vaultfake001', name: 'Example vault' },
   tags: ['obsidian-vault-tools/account'],
 };
 const e2eeNotes = {
   id: 'e2eeitemfake001',
   title: 'Obsidian E2EE — Notes',
-  vault: { id: 'vaultfake001', name: 'Personal' },
+  vault: { id: 'vaultfake001', name: 'Example vault' },
   tags: ['obsidian-vault-tools/e2ee', 'obsidian-vault-tools/vault/Notes'],
 };
 const e2eeWork = {
@@ -54,8 +54,8 @@ describe('buildConfigFromItems', () => {
     assert.ok(secretsText.includes(`OBSIDIAN_EMAIL=${ref('vaultfake001', 'acctitemfake001', 'username')}`));
     assert.ok(secretsText.includes(`OBSIDIAN_PASSWORD=${ref('vaultfake001', 'acctitemfake001', 'password')}`));
     assert.ok(secretsText.includes(`OBSIDIAN_MFA=${ref('vaultfake001', 'acctitemfake001', 'one-time password?attribute=otp')}`));
-    assert.ok(secretsText.includes(`# Obsidian account. vault: Personal, item: Obsidian account`));
-    assert.ok(secretsText.includes(`# vault: Personal, item: Obsidian E2EE — Notes`));
+    assert.ok(secretsText.includes(`# Obsidian account. vault: Example vault, item: Obsidian account`));
+    assert.ok(secretsText.includes(`# vault: Example vault, item: Obsidian E2EE — Notes`));
     assert.ok(secretsText.includes(`OBSIDIAN_E2EE_NOTES=${ref('vaultfake001', 'e2eeitemfake001', 'password')}`));
     assert.ok(secretsText.includes(`# vault: Work vault, item: Obsidian E2EE — Work`));
     assert.ok(secretsText.includes(`OBSIDIAN_E2EE_WORK=${ref('vaultfake002', 'e2eeitemfake002', 'password')}`));

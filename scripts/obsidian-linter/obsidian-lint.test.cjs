@@ -77,7 +77,7 @@ test('obsidian-lint.cjs lintVaultViaCli launches app minimized when not running,
     };
   };
 
-  const vaultDir = path.resolve('C:\\TestVaults\\Personal');
+  const vaultDir = path.resolve('C:\\TestVaults\\Notes');
   const obsJson = {
     cli: true,
     vaults: { abc: { path: vaultDir, ts: 1, open: true } },
@@ -106,7 +106,7 @@ test('obsidian-lint.cjs lintVaultViaCli launches app minimized when not running,
   assert.equal(res.considered, 2);
   assert.deepEqual(res.changed, ['NoteA.md']);
   assert.equal(res.version, '1.35.0');
-  assert.equal(calls.some((c) => c[1] === 'vault=Personal' && c[2] === 'eval'), true);
+  assert.equal(calls.some((c) => c[1] === 'vault=Notes' && c[2] === 'eval'), true);
 });
 
 test('obsidian-lint.cjs falls back cleanly to lint.cjs when vault is not registered in obsidian.json', () => {

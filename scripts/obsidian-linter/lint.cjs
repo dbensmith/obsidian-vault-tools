@@ -84,36 +84,10 @@ function resolvePluginDataPath(vaultDir = VAULT) {
 }
 
 function loadConfiguredVaults(opts = {}) {
-  let vaults = [];
-  try {
-    vaults = configLib.loadConfig(opts).vaults.map((v) => v.path);
-  } catch {
-    vaults = [];
-  }
-  const env = opts.env || process.env;
-  const extra = env.OBSIDIAN_LINT_EXTRA_VAULTS || '';
-  if (extra) {
-    for (const entry of extra.split(path.delimiter)) {
-      if (entry.trim()) vaults.push(path.resolve(entry.trim()));
-    }
-  }
-  return vaults;
+  return configLib.loadVaultPaths(opts);
 }
 
-function isPathInside(childPath, parentDir) {
-  const rel = path.relative(parentDir, childPath);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
-function findVaultForPath(targetPath, vaults = loadConfiguredVaults()) {
-  const abs = path.resolve(targetPath);
-  // Match longest prefix first in case of nested paths.
-  const sorted = [...vaults].sort((a, b) => b.length - a.length);
-  for (const v of sorted) {
-    if (isPathInside(abs, v)) return v;
-  }
-  return null;
-}
+const { findVaultForPath } = configLib;
 
 // Vault resolution order: --vault, then OBSIDIAN_VAULT, then the configured
 // vault containing the first target path, then the one containing `cwd`.
@@ -121,7 +95,7 @@ function resolveTargetVault(opts = {}) {
   const env = opts.env || process.env;
   if (opts.vaultArg) return path.resolve(opts.vaultArg);
   if (env.OBSIDIAN_VAULT) return path.resolve(env.OBSIDIAN_VAULT);
-  const vaults = opts.vaults || loadConfiguredVaults({ env, ...opts.configOpts });
+  const vaults = opts.vaults || loadConfiguredVaults({ ...opts.configOpts, env });
   const cwd = opts.cwd || process.cwd();
   for (const target of opts.targets || []) {
     const matched = findVaultForPath(path.resolve(cwd, target), vaults);

@@ -10,8 +10,8 @@
 //   - stop:      lints the vault's changed notes (delegates to the existing
 //                `--hook --sweep` logic in obsidian-lint.cjs)
 //
-// Fast path FIRST: the vault list is loaded with plain fs (no linter, no
-// config library, nothing spawned). Outside a configured vault — or for a
+// Fast path FIRST: the vault list is loaded from config with node builtins
+// only (no linter, nothing spawned). Outside a configured vault — or for a
 // non-Markdown post-edit path — this exits 0 at once, so the hook costs
 // almost nothing for ordinary coding work.
 //
@@ -25,7 +25,6 @@
 // printed to stderr and exit 0.
 
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 
 const HARNESS_ALIASES = { antigravity: 'agy', gemini: 'agy' };
@@ -159,93 +158,31 @@ function normalizePayload(payload, harnessOrOpts, eventMaybe) {
 const normalizeHookPayload = normalizePayload;
 
 // ---------------------------------------------------------------------------
-// Fast vault loading with plain fs (sync.config.json + local override).
-// Mirrors scripts/lib/config.cjs without requiring it, so the fast path
-// loads nothing beyond node builtins fs/os/path.
+// Vault paths come from scripts/lib/config.cjs, which needs only node
+// builtins, so the fast path stays cheap. Scratch/test vaults can be added
+// through OBSIDIAN_VAULT and OBSIDIAN_LINT_EXTRA_VAULTS.
 // ---------------------------------------------------------------------------
-function expandHomeFast(p, homedir) {
-  const home = typeof homedir === 'function' ? homedir() : (homedir || os.homedir());
-  const s = String(p);
-  if (s === '~') return home;
-  if (s.startsWith('~/') || s.startsWith('~\\')) return path.join(home, s.slice(2));
-  return s;
-}
+const configLib = require('../lib/config.cjs');
+const { findVaultForPath } = configLib;
 
-function readJsonSafe(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
-}
-
-function loadVaultPathsFast(opts = {}) {
+function loadVaultPaths(opts = {}) {
   const env = opts.env || process.env;
-  const repoRoot = opts.repoRoot || path.resolve(__dirname, '..', '..');
   const homedir = opts.homedir !== undefined ? opts.homedir : opts.homeDir;
-  const configFile = opts.configFile || env.OBSIDIAN_VAULT_TOOLS_CONFIG_FILE ||
-    path.join(repoRoot, 'config', 'sync.config.json');
-  const localConfigFile = opts.localConfigFile || env.OBSIDIAN_VAULT_TOOLS_LOCAL_CONFIG_FILE ||
-    path.join(repoRoot, 'config', 'sync.config.local.json');
-
-  const tracked = asObject(readJsonSafe(configFile));
-  const local = readJsonSafe(localConfigFile);
-  const localObj = local && typeof local === 'object' ? local : null;
-
-  const rootRaw = (localObj && localObj.root !== undefined ? localObj.root : tracked.root) || '~/Obsidian';
-  const expandedRoot = expandHomeFast(rootRaw, homedir);
-  const rootPath = path.isAbsolute(expandedRoot) ? path.resolve(expandedRoot) : path.resolve(repoRoot, expandedRoot);
-
-  const vaultsRaw = (localObj && Array.isArray(localObj.vaults))
-    ? localObj.vaults
-    : (Array.isArray(tracked.vaults) ? tracked.vaults : []);
-
-  const paths = [];
-  const seen = new Set();
-  const pushResolved = (resolved) => {
-    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-    if (!seen.has(key)) { seen.add(key); paths.push(resolved); }
-  };
-  const pushVaultPath = (value) => {
-    const expanded = expandHomeFast(value, homedir);
-    pushResolved(path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(rootPath, expanded));
-  };
-
-  for (const v of vaultsRaw) {
-    if (typeof v === 'string') { if (v.trim()) pushVaultPath(v); continue; }
-    const o = asObject(v);
-    if (typeof o.path === 'string' && o.path.trim() !== '') pushVaultPath(o.path);
-    else if (typeof o.folder === 'string' && o.folder.trim() !== '') pushResolved(path.resolve(rootPath, o.folder));
-  }
-
-  // Scratch/test vaults injected through the environment (same conventions
-  // obsidian-lint.cjs already honours).
-  if (typeof env.OBSIDIAN_VAULT === 'string' && env.OBSIDIAN_VAULT.trim() !== '') {
-    pushResolved(path.resolve(expandHomeFast(env.OBSIDIAN_VAULT.trim(), homedir)));
-  }
-  const extra = typeof env.OBSIDIAN_LINT_EXTRA_VAULTS === 'string' ? env.OBSIDIAN_LINT_EXTRA_VAULTS : '';
-  if (extra) {
-    for (const entry of extra.split(path.delimiter)) {
-      if (entry.trim()) pushResolved(path.resolve(expandHomeFast(entry.trim(), homedir)));
-    }
+  const repoRoot = opts.repoRoot || configLib.REPO_ROOT;
+  const paths = configLib.loadVaultPaths({
+    env,
+    homedir,
+    repoRoot,
+    configFile: opts.configFile || env.OBSIDIAN_VAULT_TOOLS_CONFIG_FILE || undefined,
+    localConfigFile: opts.localConfigFile || env.OBSIDIAN_VAULT_TOOLS_LOCAL_CONFIG_FILE || undefined,
+  });
+  const scratch = typeof env.OBSIDIAN_VAULT === 'string' ? env.OBSIDIAN_VAULT.trim() : '';
+  if (scratch) {
+    const resolved = path.resolve(configLib.expandHome(scratch, { homedir }));
+    if (!paths.some((p) => configLib.pathKey(p) === configLib.pathKey(resolved))) paths.push(resolved);
   }
   return paths;
 }
-const loadConfiguredVaultPaths = loadVaultPathsFast;
-const getVaultPaths = loadVaultPathsFast;
-
-function isPathInside(childPath, parentDir) {
-  const abs = path.resolve(String(childPath));
-  const parent = path.resolve(String(parentDir));
-  const rel = path.relative(parent, abs);
-  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
-}
-
-function findVaultForPath(targetPath, vaults = []) {
-  const abs = path.resolve(String(targetPath));
-  const sorted = [...vaults].sort((a, b) => String(b).length - String(a).length);
-  for (const v of sorted) {
-    if (v && isPathInside(abs, v)) return path.resolve(String(v));
-  }
-  return null;
-}
-const vaultForPath = findVaultForPath;
 
 // ---------------------------------------------------------------------------
 // Default lint runner: delegate to obsidian-lint.cjs (never duplicate it).
@@ -353,7 +290,7 @@ async function runHook(input = {}, opts = {}) {
     else if (typeof opts.loadVaultPaths === 'function') vaultPaths = await opts.loadVaultPaths({ env, homedir: opts.homedir, repoRoot: opts.repoRoot });
     else if (typeof opts.vaults === 'function') vaultPaths = await opts.vaults({ env });
     else if (Array.isArray(opts.vaults)) vaultPaths = opts.vaults;
-    else vaultPaths = loadVaultPathsFast({
+    else vaultPaths = loadVaultPaths({
       env, homedir: opts.homedir !== undefined ? opts.homedir : opts.homeDir,
       repoRoot: opts.repoRoot, configFile: opts.configFile, localConfigFile: opts.localConfigFile,
     });
@@ -473,13 +410,8 @@ module.exports = {
   normalizeHookPayload,
   normalizeHarness,
   normalizeEventName,
-  loadVaultPathsFast,
-  loadConfiguredVaultPaths,
-  getVaultPaths,
-  expandHomeFast,
-  isPathInside,
+  loadVaultPaths,
   findVaultForPath,
-  vaultForPath,
   defaultRunLint,
   runHook,
   handleHook,
