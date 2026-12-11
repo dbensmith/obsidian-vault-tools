@@ -1,0 +1,20 @@
+# Agent hooks design
+
+Hooks are global, user-level harness configuration — not files inside vaults:
+
+- Claude Code: `~/.claude/settings.json`
+- Antigravity CLI: `~/.gemini/config/hooks.json`
+- OpenCode: `~/.config/opencode/plugins/obsidian-vault-tools.js`
+
+One install per machine covers every configured vault, works whatever folder the agent starts in, and survives moving or renaming vaults. Setup writes absolute Node and script paths because each harness runs hook commands through a different shell (for example `cmd.exe` for agy, Git Bash for Claude Code on Windows).
+
+Why not a vault-local `.agents/` hook directory?
+
+- agy reads `.agents/` only from the launch folder up to the repository root, and vaults are not repositories, so a vault-local hook would not reliably load.
+- Obsidian Sync skips dot-folders, so a synced `.agents/` directory would not reach other machines anyway.
+
+Consequences:
+
+- A hook must be cheap when nothing is in scope: outside a configured vault, or for a non-Markdown path, it exits at once and spawns nothing.
+- Inside a configured vault, a post-write lint runs immediately, and a stop-time sweep lints the vault's changed notes, catching anything the write hook missed.
+- A broken hook must never break an agent turn. Claude Code surfaces unlintable notes after a write; agy and OpenCode swallow hook failures. `setup:check` proves each installed hook on a scratch note in a temporary vault.

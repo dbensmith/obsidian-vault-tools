@@ -1,0 +1,18 @@
+# Agent hooks
+
+Setup installs user-level hooks for each detected harness. All three call the same repository hook with absolute Node and script paths, so they work from any shell. On a write inside a configured vault, the hook lints the note. At turn end it sweeps the vault's changed notes.
+
+| Harness | File written | Events |
+| --- | --- | --- |
+| Claude Code | `~/.claude/settings.json` (`hooks.PostToolUse`, `hooks.Stop`) | After `Write`, `Edit`, and `MultiEdit`; at stop |
+| Antigravity CLI (`agy`) | `~/.gemini/config/hooks.json`, group `obsidian-vault-tools` | After `write_file` and `edit_file`; at stop |
+| OpenCode | `~/.config/opencode/plugins/obsidian-vault-tools.js` (generated plugin file; regenerated every setup run — do not edit) | After eligible write tools (`write`, `edit`, `patch`, `apply_patch`, `write_file`, `edit_file`); at session end |
+
+Behaviour common to all harnesses:
+
+- Outside a configured vault, or for a non-Markdown path, the hook is a no-op: it exits quickly and spawns nothing.
+- Claude Code and agy JSON files keep all your other settings and hooks; setup replaces only its own entries and writes back only on change.
+- Outcomes differ by harness contract: Claude Code reports an unlintable note on stderr and exits 2 after a write (the agent sees it), while stop never blocks; agy always prints `{}` and exits 0, with failures on stderr; the OpenCode plugin passes only the exit code and swallows failures.
+- `setup:check` verifies each installed hook on a scratch note in a temporary vault (outside this repository, deleted after), so a broken hook path shows as drift before it breaks a real edit.
+
+Repair path: `mise run setup`, then `mise run setup:check` (see [Enable or repair agent hooks](../how-to/enable-or-repair-agent-hooks.md)).
