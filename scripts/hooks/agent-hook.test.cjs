@@ -257,7 +257,7 @@ describe('agent-hook output contracts (injected runner)', () => {
     assert.equal(ok.stdout, '{}\n');
   });
 
-  it('opencode is exit-code only', async () => {
+  it('opencode keeps stderr only on exit 2', async () => {
     const failed = await agentHook.runHook({
       harness: 'opencode', event: 'post-edit', payload: { filePaths: [note], cwd: vault },
     }, {
@@ -266,7 +266,7 @@ describe('agent-hook output contracts (injected runner)', () => {
     });
     assert.equal(failed.exitCode, 2);
     assert.equal(failed.stdout, '');
-    assert.equal(failed.stderr, '');
+    assert.equal(failed.stderr, 'err\n');
     const stop = await agentHook.runHook({
       harness: 'opencode', event: 'stop', payload: { filePaths: [], cwd: vault },
     }, {
@@ -274,6 +274,15 @@ describe('agent-hook output contracts (injected runner)', () => {
       runLint: async () => ({ status: 2, stdout: '', stderr: 'err' }),
     });
     assert.equal(stop.exitCode, 0);
+    assert.equal(stop.stderr, '');
+    const crashed = await agentHook.runHook({
+      harness: 'opencode', event: 'post-edit', payload: { filePaths: [note], cwd: vault },
+    }, {
+      vaultPaths: [vault],
+      runLint: () => { throw new Error('runner exploded'); },
+    });
+    assert.equal(crashed.exitCode, 0);
+    assert.equal(crashed.stderr, '');
   });
 
   it('never throws: an exploding runner exits 0 with the error on stderr', async () => {
@@ -461,7 +470,7 @@ describe('agent-hook framework pass (post-edit)', () => {
     } finally { cleanupDir(vault); }
   });
 
-  it('block mode exits 2 for Claude and opencode (exit code only); agy never blocks', async () => {
+  it('block mode exits 2 with findings for Claude and opencode; agy never blocks', async () => {
     const { vault, note } = setup('block');
     try {
       const claude = await hook('claude', vault, note);
@@ -473,7 +482,7 @@ describe('agent-hook framework pass (post-edit)', () => {
       assert.match(agy.stderr, /\[required-field\]/);
       const opencode = await hook('opencode', vault, note);
       assert.equal(opencode.exitCode, 2);
-      assert.equal(opencode.stderr, '');
+      assert.match(opencode.stderr, /\[required-field\] last_verified is required/);
     } finally { cleanupDir(vault); }
   });
 
@@ -494,6 +503,9 @@ describe('agent-hook framework pass (post-edit)', () => {
       const res = await hook('claude', vault, note);
       assert.equal(res.exitCode, 0);
       assert.match(res.stderr, /^framework: .*unknown key "statusez"/m);
+      const opencode = await hook('opencode', vault, note);
+      assert.equal(opencode.exitCode, 0);
+      assert.equal(opencode.stderr, '', 'infra errors stay silent for opencode');
     } finally { cleanupDir(vault); }
   });
 
