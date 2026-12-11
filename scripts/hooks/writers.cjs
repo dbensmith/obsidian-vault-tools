@@ -739,7 +739,12 @@ function runOpenCodePluginScratch(attempt, stdinText, env, tmpVault) {
     '',
   ].join('\n');
   fs.writeFileSync(loaderPath, loader, 'utf8');
-  return processLib.runSync(attempt.nodePath, [loaderPath, attempt.pluginFile, attempt.event], {
+  // Load a .mjs copy: Node picks a .js file's module type from the nearest
+  // package.json, which may be CommonJS above the real plugins folder.
+  // OpenCode itself always loads the plugin as an ES module.
+  const pluginCopy = path.join(tmpVault, 'opencode-plugin-under-test.mjs');
+  fs.copyFileSync(attempt.pluginFile, pluginCopy);
+  return processLib.runSync(attempt.nodePath, [loaderPath, pluginCopy, attempt.event], {
     input: stdinText, timeout: 60000, env,
   });
 }

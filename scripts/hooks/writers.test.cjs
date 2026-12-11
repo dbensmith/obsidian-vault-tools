@@ -399,6 +399,35 @@ describe('installAgentHooks orchestration', () => {
     } finally { cleanupDir(home); }
   });
 
+  it('OpenCode scratch verification passes when a commonjs package.json sits above the plugin folder', () => {
+    const home = tmpDir('writers-home-');
+    const fixture = FAKE_LINTER_DIR;
+    try {
+      const opts = {
+        homedir: home,
+        harnesses: ['opencode'],
+        nodePath: process.execPath,
+        scriptPath: SCRIPT,
+        pluginSourceDir: fixture,
+      };
+      writers.installAgentHooks({ ...opts });
+      const pluginFile = harnessLib.harnessConfigFile('opencode', { homedir: home });
+      assert.equal(fs.existsSync(pluginFile), true);
+      // The generated plugin is an ES module (.js with export syntax), but
+      // the nearest package.json above the plugins folder declares
+      // CommonJS, so Node would load the .js file as CommonJS and fail.
+      // Scratch verification loads a .mjs copy instead (as OpenCode loads
+      // the plugin as an ES module), so it must still pass for real.
+      const packageJson = path.join(path.dirname(path.dirname(pluginFile)), 'package.json');
+      fs.writeFileSync(packageJson, '{"type":"commonjs"}\n', 'utf8');
+      const results = writers.installAgentHooks({ ...opts, check: true });
+      const opencode = results.find((r) => r.harness === 'opencode');
+      assert.equal(opencode.status, 'ok', JSON.stringify(results, null, 2));
+      assert.equal(opencode.scratch && opencode.scratch.ran, true, JSON.stringify(opencode));
+      assert.equal(opencode.scratch.ok, true, JSON.stringify(opencode.scratch.reasons));
+    } finally { cleanupDir(home); }
+  });
+
   it('check mode with a scratch runner verifies every installed hook once per event', () => {
     const home = tmpDir('writers-home-');
     const fixture = FAKE_LINTER_DIR;
