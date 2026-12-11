@@ -437,10 +437,10 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
   }
 
   // 5. community-plugins.json and 6. app.json are the managed-JSON files:
-  //    both go through the one shared helper (lib/managed-json.cjs, the
-  //    applyManagedJson in lib/fs.cjs), compared by value so Obsidian's
-  //    own rewrite format (indent/key order/no trailing newline) is
-  //    never churned, and written back in the existing file's style.
+  //    both go through the one shared helper (lib/managed-json.cjs),
+  //    compared by value so Obsidian's own rewrite format (indent/key
+  //    order/no trailing newline) is never churned, and written back in
+  //    the existing file's style.
   //    A malformed or wrong-shaped existing file throws instead of being
   //    silently replaced (the user's settings are never discarded); the
   //    `expected` wording keeps those long-standing error messages.
