@@ -7,6 +7,7 @@ Go from clone to a linted agent edit on a Windows, macOS, or GUI Linux desktop.
 3. Run the bootstrap script:
    - Windows: `.\bootstrap.ps1`
    - Linux/WSL: `./bootstrap.sh`
+   - Bootstrap usage errors (an unknown argument, or `--role` without `desktop` or `headless`) exit 2.
 4. Approve the one 1Password prompt if it appears. Setup seeds the gitignored local config, installs agent hooks for the harnesses present, seeds missing plugins and the canonical Linter rules, and verifies desktop Sync.
 5. If setup reports a disconnected vault, open that vault in Obsidian and follow its printed step: Settings → Sync → Connect to remote vault. Enter the end-to-end encryption password from 1Password only if the step asks for one.
 6. If setup reports the Obsidian CLI is disabled, enable Settings → General → Command line interface in Obsidian, leave the app open, and re-run `mise run setup`.

@@ -67,4 +67,5 @@ A plain (non-reference) value already set in the environment wins for that name 
 | Variable | Meaning |
 | --- | --- |
 | `OBSIDIAN_MACHINE_ROLE` | `desktop` or `headless`; overrides the configured `role` |
+| `OBSIDIAN_JSON_PATH` | Path to Obsidian's `obsidian.json` (the open-vault registry); overrides the per-OS default read by setup and lint |
 | `OP_SERVICE_ACCOUNT_TOKEN` | Headless 1Password authentication where `op signin` is not used |

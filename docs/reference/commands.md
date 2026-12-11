@@ -22,3 +22,11 @@ Every task in `mise.toml`. Run from this repository root unless the task says th
 | `github:protect:check` | Check the GitHub `main` ruleset against `.github/rulesets/main.json` (exit 1 on drift) | `.github/rulesets/main.json`; the live ruleset on GitHub | Nothing |
 
 Desktop lint tasks use the official Obsidian CLI through the app when available and fall back to the headless runner otherwise. Headless lint tasks always use the headless runner.
+
+## Flags and targets
+
+The scripts behind the tasks (except `test`) reject an unknown option, a missing value, and a value on a boolean flag: they print the usage text and exit 2. `--help` prints usage and exits 0 (for example `mise run lint:rules:sync -- --help`). `test` is plain `node --test`.
+
+Desktop setup enforces each vault's Linter `data.json` in the `Plugins <folder>` step, which also seeds missing plugins and `app.json`; there is no separate Linter-rules step in desktop output. `lint:rules:*` remains the standalone rules tasks.
+
+Lint tasks resolve relative targets from the current directory first, then the vault. Duplicates lint once and order is deterministic; unreadable subfolders are skipped instead of aborting the run. `--vault` and `OBSIDIAN_VAULT` expand a leading `~/`, and `OBSIDIAN_LINT_EXTRA_VAULTS` adds candidate vaults for both backends.
