@@ -8,9 +8,8 @@ directly from the upstream repositories listed in
 `config/plugins.json` (the single source of truth for plugin ids and
 repos). Plugins already present in a vault are never overwritten;
 the CodeScript Toolkit startup script in `config/codescript-toolkit/`
-keeps them current inside Obsidian. The startup script itself is this
-repo's own file (origin linked in its `README.txt`), not upstream
-plugin code.
+keeps them current inside Obsidian. The startup script is not this repo's
+own code: see "Startup script" below.
 
 | Plugin id | Upstream repository | Licence |
 | --------- | ------------------- | ------- |
@@ -25,3 +24,24 @@ repo ships no copies of the plugins, no licence texts or source
 offers are redistributed here; Notebook Navigator's GPL-3.0 terms
 apply to the copy downloaded from its upstream repository on the
 machine where setup seeds it.
+
+## Startup script
+
+`config/codescript-toolkit/update-plugins-startup.js` is a short
+snippet written by Abi (Obsidian Forum user Abisheik), posted in June
+2026 at
+https://forum.obsidian.md/t/use-codescript-toolkit-to-automatically-update-all-plugins-and-themes-on-obsidian-startup/104113/4.
+It is included unchanged apart from an attribution header. The post
+states no licence, so the repository's MIT licence does not cover this
+file; all credit and rights stay with its author.
+
+## Runtime npm dependencies
+
+`mise run setup` installs these per machine for the headless Linter
+runner (`scripts/obsidian-linter/package.json`); the repo does not
+redistribute them.
+
+| Package | Licence |
+| ------- | ------- |
+| `entities` | BSD-2-Clause |
+| `moment` | MIT |

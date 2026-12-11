@@ -15,6 +15,6 @@ Cross-machine tooling for Obsidian vaults that sync through Obsidian Sync. It li
 
 Start with the [documentation index](docs/index.md).
 
-Licence: not yet chosen.
+Licence: [MIT](LICENSE). Third-party code and plugins: [THIRD_PARTY.md](THIRD_PARTY.md).
 
 This repository is public, but personal configuration stays on each machine: the gitignored local files hold only 1Password references, never secret values. The [privacy model](docs/explanation/privacy-model.md) explains the guards that keep personal data out of tracked files.

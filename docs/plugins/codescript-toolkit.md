@@ -1,6 +1,6 @@
 # CodeScript Toolkit (`fix-require-modules`)
 
-Upstream: https://github.com/mnaoumov/obsidian-codescript-toolkit. The startup script comes from a forum post: https://forum.obsidian.md/t/use-codescript-toolkit-to-automatically-update-all-plugins-and-themes-on-obsidian-startup/104113/4
+Upstream: https://github.com/mnaoumov/obsidian-codescript-toolkit. The startup script is by Abi (forum user Abisheik), from a forum post: https://forum.obsidian.md/t/use-codescript-toolkit-to-automatically-update-all-plugins-and-themes-on-obsidian-startup/104113/4
 
 ## What setup seeds
 

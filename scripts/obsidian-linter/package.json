@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "Deps for lint.cjs, which runs the vault's installed Obsidian Linter plugin headlessly. Installed per machine outside the vault by `mise run setup`.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "engines": {
     "node": ">=20"
   },
