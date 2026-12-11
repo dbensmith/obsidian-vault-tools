@@ -9,6 +9,6 @@
   },
   "dependencies": {
     "entities": "4.5.0",
-    "moment": "2.30.1"
+    "moment": "2.31.0"
   }
 }
