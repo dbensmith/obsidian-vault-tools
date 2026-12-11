@@ -582,6 +582,19 @@ function harnessPresent(harness, opts = {}) {
 // vault only, so nothing touches a real vault. This is the single home of
 // scratch verification for every caller (setup-machine delegates here).
 // ---------------------------------------------------------------------------
+// WSL also ships a bash.exe (the System32 launcher or the WindowsApps
+// alias). It cannot run Windows paths, so it must never be mistaken for
+// Git Bash: in WSL, C:/... is not executable and a Windows cwd is not
+// addressable.
+function isWslBash(exe, opts = {}) {
+  if (!exe) return false;
+  const norm = String(exe).replace(/\//g, '\\').toLowerCase();
+  const env = opts.env || process.env;
+  const winDir = String(env.SystemRoot || env.windir || 'C:\\Windows')
+    .replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  return norm.startsWith(`${winDir}\\`) || norm.includes('\\windowsapps\\');
+}
+
 function findGitBashExe(opts = {}) {
   // PATH lookup first (lib/process.which, mise fallback disabled so this
   // never spawns), then the fixed Git for Windows install locations.
@@ -592,7 +605,7 @@ function findGitBashExe(opts = {}) {
     existsSync: typeof opts.existsSync === 'function' ? opts.existsSync : undefined,
     misePath: null,
   });
-  if (viaPath) return viaPath;
+  if (viaPath && !isWslBash(viaPath, opts)) return viaPath;
   const candidates = [
     'C:\\Program Files\\Git\\bin\\bash.exe',
     'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
@@ -923,6 +936,7 @@ function installAgentHooks(opts = {}) {
 
 module.exports = {
   buildHookCommand,
+  findGitBashExe,
   writeClaudeHooks,
   writeAgyHooks,
   writeOpenCodePlugin,

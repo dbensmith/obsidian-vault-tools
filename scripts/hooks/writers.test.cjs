@@ -687,3 +687,47 @@ describe('generated OpenCode plugin behaviour', () => {
     }
   });
 });
+
+describe('findGitBashExe', () => {
+  const winSet = (...paths) => {
+    const set = new Set(paths.map((p) => p.replace(/\//g, '\\').toLowerCase()));
+    return (p) => set.has(String(p).replace(/\//g, '\\').toLowerCase());
+  };
+  const winOpts = (pathEnv, existsSync) => ({
+    platform: 'win32',
+    env: { PATH: pathEnv, SystemRoot: 'C:\\Windows', PATHEXT: '.EXE' },
+    existsSync,
+  });
+
+  it('skips WSL bash on PATH and falls back to Git Bash', () => {
+    const r = writers.findGitBashExe(winOpts(
+      'C:\\Windows\\System32;C:\\Program Files\\Git\\bin',
+      winSet('C:\\Windows\\System32\\bash.exe', 'C:\\Program Files\\Git\\bin\\bash.exe'),
+    ));
+    assert.equal(r, 'C:\\Program Files\\Git\\bin\\bash.exe');
+  });
+
+  it('accepts Git Bash from PATH', () => {
+    const r = writers.findGitBashExe(winOpts(
+      'C:\\Program Files\\Git\\bin',
+      winSet('C:\\Program Files\\Git\\bin\\bash.exe'),
+    ));
+    assert.match(r, /Git\\bin\\bash\.exe$/i);
+  });
+
+  it('skips the WindowsApps bash alias too', () => {
+    const r = writers.findGitBashExe(winOpts(
+      'C:\\Users\\ben\\AppData\\Local\\Microsoft\\WindowsApps',
+      winSet('C:\\Users\\ben\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe'),
+    ));
+    assert.equal(r, null);
+  });
+
+  it('returns null when only WSL bash exists', () => {
+    const r = writers.findGitBashExe(winOpts(
+      'C:\\Windows\\System32',
+      winSet('C:\\Windows\\System32\\bash.exe'),
+    ));
+    assert.equal(r, null);
+  });
+});
