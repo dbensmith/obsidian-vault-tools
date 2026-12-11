@@ -582,6 +582,64 @@ describe('generated OpenCode plugin behaviour', () => {
     } finally { cleanupDir(dir); }
   });
 
+  function exitScript(dir, code, stderr) {
+    const script = path.join(dir, `exit-${code}-${Math.random().toString(36).slice(2)}.cjs`);
+    fs.writeFileSync(script, [
+      "'use strict';",
+      "process.stdin.resume();",
+      "process.stdin.on('end', () => {",
+      `  process.stderr.write(${JSON.stringify(stderr)});`,
+      `  process.exitCode = ${code};`,
+      "});",
+      '',
+    ].join('\n'), 'utf8');
+    return script;
+  }
+
+  it('V1: exit 2 appends hook stderr to output.output; other exits add nothing', async () => {
+    const dir = tmpDir('writers-mise-');
+    try {
+      const block = await loadPlugin(dir, process.execPath, exitScript(dir, 2, 'a.md: error [status] bad\n'));
+      const hooks = await block.server({ directory: dir });
+      const output = { output: 'Wrote file' };
+      await hooks['tool.execute.after']({ tool: 'write', args: { path: 'a.md' }, cwd: dir }, output);
+      assert.match(output.output, /^Wrote file\n\n\[obsidian-vault-tools\] .*\na\.md: error \[status\] bad$/);
+
+      for (const code of [0, 1]) {
+        const quiet = await loadPlugin(dir, process.execPath, exitScript(dir, code, 'infra noise\n'));
+        const qHooks = await quiet.server({ directory: dir });
+        const out = { output: 'Wrote file' };
+        await qHooks['tool.execute.after']({ tool: 'write', args: { path: 'a.md' }, cwd: dir }, out);
+        assert.equal(out.output, 'Wrote file', `exit ${code} must not surface`);
+      }
+
+      const missing = await loadPlugin(dir, path.join(dir, 'no-such-node'), path.join(dir, 'no-such.cjs'));
+      const mHooks = await missing.server({ directory: dir });
+      const out = { output: 'Wrote file' };
+      await mHooks['tool.execute.after']({ tool: 'write', args: { path: 'a.md' }, cwd: dir }, out);
+      assert.equal(out.output, 'Wrote file', 'a spawn failure must not surface');
+    } finally { cleanupDir(dir); }
+  });
+
+  it('V2: exit 2 appends a text item to completed result content', async () => {
+    const dir = tmpDir('writers-mise-');
+    try {
+      const plugin = await loadPlugin(dir, process.execPath, exitScript(dir, 2, 'a.md: error [status] bad\n'));
+      let toolHandler = null;
+      await plugin.setup({ directory: dir, tool: { hook: async (name, h) => { toolHandler = h; } } });
+      const arrayEvent = { status: 'completed', tool: 'write', input: { path: 'a.md' }, result: { content: [{ type: 'text', text: 'Wrote file' }] } };
+      await toolHandler(arrayEvent);
+      assert.equal(arrayEvent.result.content.length, 2);
+      assert.equal(arrayEvent.result.content[1].type, 'text');
+      assert.match(arrayEvent.result.content[1].text, /\[obsidian-vault-tools\][\s\S]*\[status\] bad/);
+
+      const stringEvent = { status: 'completed', tool: 'edit', input: { path: 'a.md' }, result: { content: 'Edited', metadata: { k: 1 } } };
+      await toolHandler(stringEvent);
+      assert.match(stringEvent.result.content, /^Edited\n\n\[obsidian-vault-tools\]/);
+      assert.deepEqual(stringEvent.result.metadata, { k: 1 });
+    } finally { cleanupDir(dir); }
+  });
+
   it('prefers Bun.spawn when Bun is present (argv array, JSON on stdin)', async () => {
     const dir = tmpDir('writers-mise-');
     const { script } = stubScript(dir);
@@ -609,6 +667,19 @@ describe('generated OpenCode plugin behaviour', () => {
       assert.equal(calls[0].opts.stdin, 'pipe');
       assert.equal(calls[0].opts.windowsHide, true);
       assert.deepEqual(JSON.parse(calls[0].data), { filePaths: ['x.md'], cwd: dir });
+      assert.equal(calls[0].opts.stderr, 'pipe');
+
+      // Exit 2 with stderr on the Bun path is surfaced too.
+      globalThis.Bun = {
+        spawn: () => ({
+          stdin: { write: () => {}, end: () => {} },
+          stderr: new Response('x.md: error [status] bad\n').body,
+          exited: Promise.resolve(2),
+        }),
+      };
+      const output = { output: 'Wrote file' };
+      await hooks['tool.execute.after']({ tool: 'write', args: { path: 'x.md' }, cwd: dir }, output);
+      assert.match(output.output, /\[obsidian-vault-tools\][\s\S]*x\.md: error \[status\] bad/);
     } finally {
       if (previousBun === undefined) delete globalThis.Bun;
       else globalThis.Bun = previousBun;

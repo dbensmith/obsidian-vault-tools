@@ -26,7 +26,10 @@
 //               otherwise. Framework findings in "report" mode go to stderr
 //               with exit 0. Stop never blocks (always 0).
 //   - agy:      always prints {} to stdout and exits 0; failures go to stderr.
-//   - opencode: exit code only; the generated plugin ignores failures.
+//   - opencode: same exit codes as claude. Stderr is kept only with exit 2
+//               (a content violation); the generated plugin appends it to
+//               the tool result so the model sees it. All other output is
+//               dropped, so hook and infrastructure errors stay silent.
 // A broken hook must never break an agent turn: unexpected errors, and an
 // invalid framework config, are printed to stderr and exit 0.
 //
@@ -142,7 +145,7 @@ async function runHook(input = {}, opts = {}) {
   const finish = (exitCode, stderr, extra = {}) => ({
     exitCode,
     stdout: extra.stdout !== undefined ? extra.stdout : agyStdout,
-    stderr: harness === 'opencode' ? '' : ensureTrailingNewline(stderr || ''),
+    stderr: harness === 'opencode' && exitCode !== 2 ? '' : ensureTrailingNewline(stderr || ''),
     normalized: extra.normalized || null,
     lintedVaults: extra.lintedVaults || [],
   });

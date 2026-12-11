@@ -18,7 +18,7 @@ A vault uses the checker only when it contains `scripts/framework.config.json`. 
 
 An invalid config never blocks an agent or a sync. The hook writes `framework: <reason>` to stderr and exits 0. Headless sync logs `framework check skipped: <reason>`. `framework:check` and `framework:report` exit 2.
 
-Antigravity CLI (`agy`) always exits 0 and shows findings on stderr. The OpenCode plugin ignores the exit code, so OpenCode agents do not see framework findings.
+Antigravity CLI (`agy`) always exits 0 and shows findings on stderr. In block mode, the OpenCode plugin adds the findings to the result of the write or edit tool, so OpenCode agents see them. In report mode, OpenCode agents do not see findings. Hook errors and an invalid config are never shown to OpenCode.
 
 ## Scope
 

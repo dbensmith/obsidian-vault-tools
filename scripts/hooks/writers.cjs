@@ -732,9 +732,11 @@ function runOpenCodePluginScratch(attempt, stdinText, env, tmpVault) {
     "if (eventName === 'stop') {",
     "  await hooks.event({ event: { type: 'session.idle', properties: { sessionID } } });",
     '} else {',
+    "  const output = { output: 'tool ok' };",
     '  for (const fp of payload.filePaths || []) {',
-    "    await hooks['tool.execute.after']({ tool: 'write', args: { path: fp }, cwd, sessionID }, {});",
+    "    await hooks['tool.execute.after']({ tool: 'write', args: { path: fp }, cwd, sessionID }, output);",
     '  }',
+    '  process.stdout.write(JSON.stringify({ output: output.output }));',
     '}',
     '',
   ].join('\n');
@@ -747,6 +749,48 @@ function runOpenCodePluginScratch(attempt, stdinText, env, tmpVault) {
   return processLib.runSync(attempt.nodePath, [loaderPath, pluginCopy, attempt.event], {
     input: stdinText, timeout: 60000, env,
   });
+}
+
+// OpenCode surfacing check: a note that breaks a blocking framework rule
+// must come back to the model inside the tool result. The scratch vault
+// gets a minimal framework config with enforce "block" and a note with an
+// unknown status. Only the generated plugin is under test here.
+const SURFACE_MARKER = '[obsidian-vault-tools]';
+
+function verifyOpenCodeSurfacing(attempt, opts) {
+  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidian-hook-surface-'));
+  try {
+    seedScratchPlugin(tmpVault, opts);
+    const { FRAMEWORK_CONFIG_REL } = require('../framework/config.cjs');
+    const configFile = path.join(tmpVault, ...FRAMEWORK_CONFIG_REL.split('/'));
+    fs.mkdirSync(path.dirname(configFile), { recursive: true });
+    fs.writeFileSync(configFile, `${JSON.stringify({
+      version: 1, enforce: 'block', statuses: ['ok'], folders: { scratch: { statuses: ['ok'] } },
+    }, null, 2)}\n`, 'utf8');
+    const notePath = path.join(tmpVault, 'scratch', 'Surface Check.md');
+    fs.mkdirSync(path.dirname(notePath), { recursive: true });
+    fs.writeFileSync(notePath, '---\ntitle: Surface Check\nstatus: not-a-status\n---\n# Surface Check\n', 'utf8');
+    const env = {
+      ...(opts.env || process.env),
+      OBSIDIAN_VAULT: tmpVault,
+      OBSIDIAN_LINT_EXTRA_VAULTS: tmpVault,
+      OBSIDIAN_LINT_BACKEND: 'headless',
+    };
+    const stdinText = JSON.stringify({ filePaths: [notePath], cwd: tmpVault });
+    const r = runOpenCodePluginScratch({ ...attempt, event: 'post-edit' }, stdinText, env, tmpVault);
+    if (!r || r.error) return [`surfacing scratch run failed: ${r && r.error ? cliLib.errorText(r.error) : 'no result'}`];
+    if (r.status !== 0) return [`surfacing scratch run exited ${r.status}: ${`${r.stdout || ''}${r.stderr || ''}`.trim().slice(0, 250)}`];
+    let output = '';
+    try { output = String(JSON.parse(r.stdout || '{}').output || ''); } catch { output = ''; }
+    if (!output.includes(SURFACE_MARKER) || !/\[status\]/.test(output)) {
+      return [`surfacing scratch run did not append the framework error to the tool result: ${output.slice(0, 250)}`];
+    }
+    return [];
+  } catch (err) {
+    return [`surfacing scratch run failed: ${cliLib.errorText(err)}`];
+  } finally {
+    fs.rmSync(tmpVault, { recursive: true, force: true });
+  }
 }
 
 function verifyInstalledHookOnScratch(harness, opts = {}) {
@@ -814,6 +858,10 @@ function verifyInstalledHookOnScratch(harness, opts = {}) {
     } finally {
       fs.rmSync(tmpVault, { recursive: true, force: true });
     }
+  }
+  if (harness === 'opencode' && !injected) {
+    const post = usable.find((a) => a.event === 'post-edit' && a.pluginFile);
+    if (post) reasons.push(...verifyOpenCodeSurfacing(post, opts));
   }
   return { harness, ran: true, ok: reasons.length === 0, reasons };
 }
