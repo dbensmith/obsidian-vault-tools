@@ -6,7 +6,11 @@
 //   node agent-hook.cjs --harness <claude|agy|opencode> --event <post-edit|stop>
 //
 // Reads a JSON payload on stdin, normalises it to { filePaths, cwd }, and:
-//   - post-edit: lints the given notes inside their configured vault
+//   - post-edit: lints the given notes inside their configured vault, then
+//                checks them against the vault's framework config when it
+//                has one (scripts/framework.config.json; see
+//                scripts/framework/). A vault without the file skips this
+//                step after one existsSync.
 //   - stop:      lints the vault's changed notes (delegates to the existing
 //                `--hook --sweep` logic in obsidian-lint.cjs)
 //
@@ -16,13 +20,15 @@
 // almost nothing for ordinary coding work.
 //
 // Output contract:
-//   - claude:   a note the Linter cannot lint prints the reason to stderr and
-//               exits 2 on post-edit (the agent sees it); 0 otherwise. Stop
-//               never blocks (always 0).
+//   - claude:   a note the Linter cannot lint, or framework errors when the
+//               vault's config sets enforce "block", prints the reason to
+//               stderr and exits 2 on post-edit (the agent sees it); 0
+//               otherwise. Framework findings in "report" mode go to stderr
+//               with exit 0. Stop never blocks (always 0).
 //   - agy:      always prints {} to stdout and exits 0; failures go to stderr.
 //   - opencode: exit code only; the generated plugin ignores failures.
-// A broken hook must never break an agent turn: unexpected errors are
-// printed to stderr and exit 0.
+// A broken hook must never break an agent turn: unexpected errors, and an
+// invalid framework config, are printed to stderr and exit 0.
 //
 // Payload normalisation lives in scripts/lib/hook-payload.cjs, harness and
 // event names in scripts/lib/harnesses.cjs, hook vault paths in
@@ -98,6 +104,22 @@ function resolveLintRunner(opts) {
   return (o) => defaultRunLint({ ...o, env: opts.env || (o && o.env) });
 }
 
+// ---------------------------------------------------------------------------
+// Default framework runner: in-process (pure Node, nothing spawned), loaded
+// lazily. Returns null when the vault has no framework config, else
+// { enforce, errors, text }. An invalid config throws; runHook reports it
+// and never blocks on it.
+// ---------------------------------------------------------------------------
+function defaultRunFramework({ vaultDir, filePaths = [] } = {}) {
+  const frameworkConfig = require('../framework/config.cjs');
+  const config = frameworkConfig.loadFrameworkConfig(vaultDir);
+  if (!config) return null;
+  const check = require('../framework/check.cjs');
+  const result = check.checkFiles(vaultDir, filePaths, config);
+  const { errors } = check.summarize(result);
+  return { enforce: config.enforce, errors, text: result.findings.length ? check.formatResult(result) : '' };
+}
+
 function ensureTrailingNewline(s) {
   if (!s) return s;
   return s.endsWith('\n') ? s : `${s}\n`;
@@ -109,8 +131,9 @@ function ensureTrailingNewline(s) {
 //           { vaultPaths, runLint, env, homedir, repoRoot,
 //             configFile, localConfigFile, cwd })
 // `payload` is the parsed stdin JSON object (main() parses stdin text via
-// lib/hook-payload parseHookPayloadText). `runLint` can be injected by
-// tests; it is not touched on the fast path.
+// lib/hook-payload parseHookPayloadText). `runLint` and `runFramework`
+// (receives { vaultDir, filePaths, harness, event }) can be injected by
+// tests; neither is touched on the fast path.
 async function runHook(input = {}, opts = {}) {
   const harness = harnessLib.normalizeHarnessOrClaude(input.harness);
   const event = harnessLib.normalizeEventName(input.event);
@@ -197,11 +220,30 @@ async function runHook(input = {}, opts = {}) {
       if (status !== 0) lintFailed = true;
     }
 
+    // Framework pass (post-edit only), after lint so it sees the linted
+    // notes. Config or engine errors are reported and never block.
+    let frameworkBlocked = false;
+    if (event !== 'stop') {
+      const runFramework = typeof opts.runFramework === 'function' ? opts.runFramework : defaultRunFramework;
+      for (const group of groups) {
+        let fw;
+        try {
+          fw = await runFramework({ vaultDir: group.vaultDir, filePaths: group.filePaths, harness, event });
+        } catch (err) {
+          stderrParts.push(`framework: ${cliLib.errorText(err)}\n`);
+          continue;
+        }
+        if (!fw) continue;
+        if (fw.text) stderrParts.push(ensureTrailingNewline(fw.text));
+        if (fw.enforce === 'block' && fw.errors > 0) frameworkBlocked = true;
+      }
+    }
+
     const stderr = stderrParts.join('');
-    if (spawnFailed) return finish(0, stderr, { normalized, lintedVaults });
+    const blocked = (lintFailed && !spawnFailed) || frameworkBlocked;
     if (harness === 'agy') return finish(0, stderr, { normalized, lintedVaults });
     if (event === 'stop') return finish(0, stderr, { normalized, lintedVaults });
-    return finish(lintFailed ? 2 : 0, stderr, { normalized, lintedVaults });
+    return finish(blocked ? 2 : 0, stderr, { normalized, lintedVaults });
   } catch (err) {
     const msg = `${cliLib.errorText(err)}\n`;
     return finish(0, harness === 'opencode' ? '' : msg);
