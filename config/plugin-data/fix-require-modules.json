@@ -1,0 +1,11 @@
+{
+  "defaultCodeButtonConfig": "",
+  "invocableScriptsFolder": "",
+  "mobileChangesCheckingIntervalInSeconds": 300,
+  "modulesRoot": "",
+  "scratchScriptPath": "Scratch script.md",
+  "shouldHandleProtocolUrls": false,
+  "shouldShowTempPluginLoadUnloadNotices": true,
+  "shouldUseSyncFallback": false,
+  "startupScriptPath": "scripts/codescript-toolkit/update-plugins-startup.js"
+}

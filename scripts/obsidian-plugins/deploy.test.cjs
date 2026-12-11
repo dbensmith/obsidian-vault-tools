@@ -9,118 +9,295 @@ const path = require('node:path');
 const {
   REQUIRED_COMMUNITY_PLUGINS,
   B1_SAFE_APP_SETTINGS,
-  verifyPinnedPlugins,
+  PLUGINS_FILE,
+  PLUGIN_DATA_DIR,
+  STARTUP_SCRIPT_DEST_REL,
+  STARTUP_SCRIPT_SOURCE,
+  loadPluginsConfig,
   deployVaultConfig,
 } = require('./deploy.cjs');
 
-const FAKE_LINTER_DIR = path.join(__dirname, '..', 'obsidian-linter', 'fixtures', 'fake-linter');
 const CANONICAL_RULES = path.join(__dirname, '..', '..', 'rules', 'obsidian-linter', 'data.json');
+const EXPECTED_PLUGINS = [
+  { id: 'obsidian-linter', repo: 'platers/obsidian-linter' },
+  { id: 'obsidian-custom-attachment-location', repo: 'mnaoumov/obsidian-custom-attachment-location' },
+  { id: 'advanced-rename-and-delete-handler', repo: 'mnaoumov/obsidian-advanced-rename-and-delete-handler' },
+  { id: 'notebook-navigator', repo: 'johansan/notebook-navigator' },
+  { id: 'fix-require-modules', repo: 'mnaoumov/obsidian-codescript-toolkit' },
+];
 
-test('verifyPinnedPlugins validates all recorded SHA-256 checksums', () => {
-  const checksums = verifyPinnedPlugins();
-  assert.equal(checksums['obsidian-custom-attachment-location'].version, '17.4.1');
-  assert.equal(checksums['advanced-rename-and-delete-handler'].version, '3.5.2');
-  assert.equal(checksums['notebook-navigator'].version, '3.5.1');
+function fakeResponse(status, body = '') {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    statusText: status === 200 ? 'OK' : '',
+    arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    text: async () => buf.toString('utf8'),
+  };
+}
+
+// Fake global fetch: serves the latest-release assets of every plugin in
+// config/plugins.json. Options:
+//   failPlugin / failAssets: plugin id (or "repo:<owner/name>") / asset names to fail with failStatus
+//   throwFor: plugin ids whose downloads throw (network error)
+//   noStylesFor: plugin ids whose styles.css is a 404
+//   manifestIdFor: map of plugin id -> id to put in its downloaded manifest
+// Every requested URL is recorded on fetch.calls.
+function makeFakeFetch(opts = {}) {
+  const pluginsByRepo = new Map(EXPECTED_PLUGINS.map((p) => [p.repo, p]));
+  const failFor = new Set(opts.failPlugin ? [opts.failPlugin] : [...(opts.failPlugins || [])]);
+  const failAssets = new Set(opts.failAssets || []);
+  const throwFor = new Set(opts.throwFor || []);
+  const noStylesFor = new Set(opts.noStylesFor || []);
+  const calls = [];
+  const fetchFn = async (url) => {
+    calls.push(String(url));
+    const m = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/releases\/latest\/download\/(.+)$/.exec(String(url));
+    assert.ok(m, `unexpected fetch URL: ${url}`);
+    const [, repo, asset] = m;
+    const plugin = pluginsByRepo.get(repo);
+    assert.ok(plugin, `unknown repo in fetch URL: ${url}`);
+    if (throwFor.has(plugin.id)) throw new Error('network unreachable (fake)');
+    if ((failFor.has(plugin.id) || failFor.has(`repo:${repo}`)) && (!failAssets.size || failAssets.has(asset))) {
+      return fakeResponse(opts.failStatus || 500, 'fake download failure');
+    }
+    if (asset === 'styles.css' && noStylesFor.has(plugin.id)) return fakeResponse(404, 'not found');
+    if (asset === 'manifest.json') {
+      const id = (opts.manifestIdFor && opts.manifestIdFor[plugin.id]) || plugin.id;
+      return fakeResponse(200, `${JSON.stringify({ id, name: plugin.id, version: '9.9.9', isDesktopOnly: false }, null, 2)}\n`);
+    }
+    if (asset === 'main.js') return fakeResponse(200, `// fake ${plugin.id} main.js\n`);
+    if (asset === 'styles.css') return fakeResponse(200, `/* fake ${plugin.id} styles.css */\n`);
+    return fakeResponse(404, 'not found');
+  };
+  fetchFn.calls = calls;
+  return fetchFn;
+}
+
+function tmpVault(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-vault-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function pluginFile(vault, id, name) {
+  return path.join(vault, '.obsidian', 'plugins', id, name);
+}
+
+test('config/plugins.json is the single source of truth for plugins', () => {
+  assert.deepEqual(loadPluginsConfig(), EXPECTED_PLUGINS);
+  assert.deepEqual(loadPluginsConfig(PLUGINS_FILE), EXPECTED_PLUGINS);
+  assert.deepEqual(REQUIRED_COMMUNITY_PLUGINS, EXPECTED_PLUGINS.map((p) => p.id));
 });
 
-test('deployVaultConfig deploys Linter rules + B1-safe plugins and settings idempotently', () => {
-  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-vault-'));
-  try {
-    // Pre-existing unrelated app.json key and community plugin must be preserved
-    const obsDir = path.join(tmpVault, '.obsidian');
-    fs.mkdirSync(obsDir, { recursive: true });
-    fs.writeFileSync(path.join(obsDir, 'app.json'), '{"readableLineLength":false}\n', 'utf8');
-    fs.writeFileSync(path.join(obsDir, 'community-plugins.json'), '["custom-other"]\n', 'utf8');
-
-    // Check mode reports drift without writing
-    const checkRes = deployVaultConfig(tmpVault, { check: true });
-    assert.equal(checkRes.status, 'drift');
-    assert.ok(checkRes.drifts.length > 0);
-    assert.equal(fs.existsSync(path.join(obsDir, 'plugins', 'obsidian-linter', 'data.json')), false);
-
-    // Apply mode deploys all plugins & settings
-    const applyRes = deployVaultConfig(tmpVault);
-    assert.equal(applyRes.status, 'changed');
-
-    const community = JSON.parse(fs.readFileSync(path.join(obsDir, 'community-plugins.json'), 'utf8'));
-    assert.ok(community.includes('custom-other'));
-    for (const id of REQUIRED_COMMUNITY_PLUGINS) {
-      assert.ok(community.includes(id), `missing plugin ${id} in community-plugins.json`);
-    }
-    // Bundled plugins are copied for the pinned three. Obsidian Linter's bundle is
-    // installed per vault by Obsidian itself, so only its canonical data.json is deployed.
-    for (const id of ['obsidian-custom-attachment-location', 'advanced-rename-and-delete-handler', 'notebook-navigator']) {
-      assert.ok(fs.existsSync(path.join(obsDir, 'plugins', id, 'main.js')), `missing ${id}/main.js`);
-      assert.ok(fs.existsSync(path.join(obsDir, 'plugins', id, 'manifest.json')), `missing ${id}/manifest.json`);
-      assert.ok(fs.existsSync(path.join(obsDir, 'plugins', id, 'styles.css')), `missing ${id}/styles.css`);
-    }
-    assert.equal(fs.existsSync(path.join(obsDir, 'plugins', 'obsidian-linter', 'main.js')), false);
-
-    const appJson = JSON.parse(fs.readFileSync(path.join(obsDir, 'app.json'), 'utf8'));
-    assert.equal(appJson.readableLineLength, false);
-    for (const [k, v] of Object.entries(B1_SAFE_APP_SETTINGS)) {
-      assert.equal(appJson[k], v, `app.json.${k} mismatch`);
-    }
-
-    const ardhData = JSON.parse(
-      fs.readFileSync(path.join(obsDir, 'plugins', 'advanced-rename-and-delete-handler', 'data.json'), 'utf8')
-    );
-    assert.equal(ardhData.shouldHandleRenames, true);
-    assert.equal(ardhData.shouldHandleDeletions, false);
-    assert.equal(ardhData.shouldRenameAttachmentFolder, true);
-
-    const calData = JSON.parse(
-      fs.readFileSync(path.join(obsDir, 'plugins', 'obsidian-custom-attachment-location', 'data.json'), 'utf8')
-    );
-    assert.equal(calData.attachmentFolderPath, './attachments/{{noteFileName}}');
-
-    // Canonical Linter rules are deployed verbatim
-    assert.equal(
-      fs.readFileSync(path.join(obsDir, 'plugins', 'obsidian-linter', 'data.json'), 'utf8'),
-      fs.readFileSync(CANONICAL_RULES, 'utf8')
-    );
-    const linterData = JSON.parse(
-      fs.readFileSync(path.join(obsDir, 'plugins', 'obsidian-linter', 'data.json'), 'utf8')
-    );
-    assert.equal(linterData.ruleConfigs['yaml-timestamp']['date-modified-source-of-truth'], 'user or Linter edits');
-    assert.equal(linterData.lintOnFileChange, true);
-
-    // Second run is a no-op
-    const rerunRes = deployVaultConfig(tmpVault);
-    assert.equal(rerunRes.status, 'ok');
-    assert.equal(rerunRes.changes.length, 0);
-  } finally {
-    fs.rmSync(tmpVault, { recursive: true, force: true });
+test('check mode reports missing plugins and seeded settings as drift, downloads nothing, writes nothing', async (t) => {
+  const vault = tmpVault(t);
+  const fetchFn = makeFakeFetch();
+  const res = await deployVaultConfig(vault, { check: true, fetch: fetchFn });
+  assert.equal(res.status, 'drift');
+  assert.deepEqual(fetchFn.calls, [], 'check mode must never fetch');
+  for (const { id } of EXPECTED_PLUGINS) {
+    assert.ok(res.drifts.includes(`plugins/${id}/manifest.json`), `missing plugin drift for ${id}: ${res.drifts.join(', ')}`);
   }
+  assert.ok(res.drifts.includes('plugins/obsidian-linter/data.json'));
+  assert.ok(res.drifts.includes('plugins/obsidian-custom-attachment-location/data.json'));
+  assert.ok(res.drifts.includes('plugins/advanced-rename-and-delete-handler/data.json'));
+  assert.ok(res.drifts.includes('plugins/fix-require-modules/data.json'));
+  assert.ok(res.drifts.includes(STARTUP_SCRIPT_DEST_REL));
+  assert.equal(fs.existsSync(path.join(vault, '.obsidian')), false, 'check mode writes nothing');
+  assert.deepEqual(res.errors, []);
 });
 
-test('deployVaultConfig copies a Linter bundle when a source directory is supplied', () => {
-  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-vault-linter-'));
-  try {
-    const res = deployVaultConfig(tmpVault, { linterDir: FAKE_LINTER_DIR });
-    assert.equal(res.status, 'changed');
-    const pluginDir = path.join(tmpVault, '.obsidian', 'plugins', 'obsidian-linter');
-    assert.equal(fs.existsSync(path.join(pluginDir, 'main.js')), true);
-    assert.equal(fs.existsSync(path.join(pluginDir, 'manifest.json')), true);
-    // data.json still comes from the canonical rules, not the bundle directory
-    assert.equal(
-      fs.readFileSync(path.join(pluginDir, 'data.json'), 'utf8'),
-      fs.readFileSync(CANONICAL_RULES, 'utf8')
-    );
-  } finally {
-    fs.rmSync(tmpVault, { recursive: true, force: true });
+test('apply mode seeds missing plugins from the latest upstream release and is idempotent', async (t) => {
+  const vault = tmpVault(t);
+  const obsDir = path.join(vault, '.obsidian');
+  fs.mkdirSync(obsDir, { recursive: true });
+  fs.writeFileSync(path.join(obsDir, 'app.json'), '{"readableLineLength":false}\n', 'utf8');
+  fs.writeFileSync(path.join(obsDir, 'community-plugins.json'), '["custom-other"]\n', 'utf8');
+
+  const fetchFn = makeFakeFetch({ noStylesFor: ['notebook-navigator'] });
+  const res = await deployVaultConfig(vault, { fetch: fetchFn });
+  assert.equal(res.status, 'changed', JSON.stringify(res.errors));
+  assert.deepEqual(res.errors, []);
+  assert.deepEqual([...res.seededPlugins].sort(), EXPECTED_PLUGINS.map((p) => p.id).sort());
+
+  // Every plugin — the Linter included — is seeded like any other.
+  for (const { id, repo } of EXPECTED_PLUGINS) {
+    const manifest = JSON.parse(fs.readFileSync(pluginFile(vault, id, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.id, id);
+    assert.equal(fs.readFileSync(pluginFile(vault, id, 'main.js'), 'utf8'), `// fake ${id} main.js\n`);
+    assert.ok(fetchFn.calls.includes(`https://github.com/${repo}/releases/latest/download/main.js`));
+    assert.ok(fetchFn.calls.includes(`https://github.com/${repo}/releases/latest/download/manifest.json`));
+    if (id === 'notebook-navigator') {
+      assert.equal(fs.existsSync(pluginFile(vault, id, 'styles.css')), false, 'a 404 styles.css is skipped');
+    } else {
+      assert.equal(fs.readFileSync(pluginFile(vault, id, 'styles.css'), 'utf8'), `/* fake ${id} styles.css */\n`);
+    }
   }
+  // No staging directories are left behind.
+  const leftovers = fs.readdirSync(path.join(obsDir, 'plugins')).filter((n) => n.startsWith('.seed-'));
+  assert.deepEqual(leftovers, []);
+
+  const community = JSON.parse(fs.readFileSync(path.join(obsDir, 'community-plugins.json'), 'utf8'));
+  assert.ok(community.includes('custom-other'), 'unrelated community plugins are preserved');
+  for (const id of REQUIRED_COMMUNITY_PLUGINS) {
+    assert.ok(community.includes(id), `missing plugin ${id} in community-plugins.json`);
+  }
+
+  const appJson = JSON.parse(fs.readFileSync(path.join(obsDir, 'app.json'), 'utf8'));
+  assert.equal(appJson.readableLineLength, false);
+  for (const [k, v] of Object.entries(B1_SAFE_APP_SETTINGS)) {
+    assert.equal(appJson[k], v, `app.json.${k} mismatch`);
+  }
+
+  // Linter rules are enforced verbatim from the canonical copy.
+  assert.equal(fs.readFileSync(pluginFile(vault, 'obsidian-linter', 'data.json'), 'utf8'), fs.readFileSync(CANONICAL_RULES, 'utf8'));
+
+  // Tracked settings are seeded (CAL / ARDH from config/plugin-data).
+  assert.equal(
+    fs.readFileSync(pluginFile(vault, 'obsidian-custom-attachment-location', 'data.json'), 'utf8'),
+    fs.readFileSync(path.join(PLUGIN_DATA_DIR, 'obsidian-custom-attachment-location.json'), 'utf8'),
+  );
+  const calData = JSON.parse(fs.readFileSync(pluginFile(vault, 'obsidian-custom-attachment-location', 'data.json'), 'utf8'));
+  assert.equal(calData.attachmentFolderPath, './attachments/{{noteFileName}}');
+  const ardhData = JSON.parse(fs.readFileSync(pluginFile(vault, 'advanced-rename-and-delete-handler', 'data.json'), 'utf8'));
+  assert.equal(ardhData.shouldHandleRenames, true);
+  assert.equal(ardhData.shouldHandleDeletions, false);
+  assert.equal(ardhData.shouldRenameAttachmentFolder, true);
+
+  // CodeScript Toolkit: seeded settings point at the seeded startup script.
+  const codescript = JSON.parse(fs.readFileSync(pluginFile(vault, 'fix-require-modules', 'data.json'), 'utf8'));
+  assert.equal(codescript.startupScriptPath, STARTUP_SCRIPT_DEST_REL);
+  assert.equal(codescript.modulesRoot, '');
+  assert.equal(codescript.mobileChangesCheckingIntervalInSeconds, 300);
+  assert.equal(
+    fs.readFileSync(path.join(vault, ...STARTUP_SCRIPT_DEST_REL.split('/')), 'utf8'),
+    fs.readFileSync(STARTUP_SCRIPT_SOURCE, 'utf8'),
+  );
+
+  // Second run is a no-op and downloads nothing.
+  const fetch2 = makeFakeFetch();
+  const rerun = await deployVaultConfig(vault, { fetch: fetch2 });
+  assert.equal(rerun.status, 'ok', JSON.stringify(rerun));
+  assert.deepEqual(rerun.changes, []);
+  assert.deepEqual(fetch2.calls, []);
 });
 
-test('deployVaultConfig treats every vault the same (no special vault is refused or skipped)', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-vault-any-'));
-  try {
-    const vault = path.join(tmp, 'Anything');
-    fs.mkdirSync(vault, { recursive: true });
-    const res = deployVaultConfig(vault, { linterDir: FAKE_LINTER_DIR });
-    assert.equal(res.status, 'changed');
-    assert.equal(fs.existsSync(path.join(vault, '.obsidian', 'plugins', 'obsidian-linter', 'data.json')), true);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+test('an installed plugin is never touched, whatever its version', async (t) => {
+  const vault = tmpVault(t);
+  // A vault where Notebook Navigator is already installed at an old version.
+  const nnDir = path.join(vault, '.obsidian', 'plugins', 'notebook-navigator');
+  fs.mkdirSync(nnDir, { recursive: true });
+  const oldManifest = `${JSON.stringify({ id: 'notebook-navigator', version: '0.0.1', isDesktopOnly: false }, null, 2)}\n`;
+  fs.writeFileSync(path.join(nnDir, 'manifest.json'), oldManifest, 'utf8');
+  fs.writeFileSync(path.join(nnDir, 'main.js'), '// my newer installed main.js\n', 'utf8');
+
+  const fetchFn = makeFakeFetch();
+  const res = await deployVaultConfig(vault, { fetch: fetchFn });
+  assert.equal(res.status, 'changed', JSON.stringify(res.errors));
+  assert.ok(res.presentPlugins.includes('notebook-navigator'));
+  assert.equal(fs.readFileSync(path.join(nnDir, 'manifest.json'), 'utf8'), oldManifest);
+  assert.equal(fs.readFileSync(path.join(nnDir, 'main.js'), 'utf8'), '// my newer installed main.js\n');
+  assert.equal(fetchFn.calls.some((u) => u.includes('johansan/notebook-navigator')), false, 'present plugins are not downloaded');
+
+  // Check mode afterwards: the old version is not drift.
+  const checked = await deployVaultConfig(vault, { check: true, fetch: makeFakeFetch() });
+  assert.equal(checked.status, 'ok', JSON.stringify(checked));
+});
+
+test('seeded settings and the startup script are never overwritten', async (t) => {
+  const vault = tmpVault(t);
+  const calDir = path.join(vault, '.obsidian', 'plugins', 'obsidian-custom-attachment-location');
+  fs.mkdirSync(calDir, { recursive: true });
+  fs.writeFileSync(path.join(calDir, 'data.json'), '{"mine":true}\n', 'utf8');
+  const startupDest = path.join(vault, ...STARTUP_SCRIPT_DEST_REL.split('/'));
+  fs.mkdirSync(path.dirname(startupDest), { recursive: true });
+  fs.writeFileSync(startupDest, '// my edited startup script\n', 'utf8');
+
+  const res = await deployVaultConfig(vault, { fetch: makeFakeFetch() });
+  assert.equal(res.status, 'changed', JSON.stringify(res.errors));
+  assert.equal(fs.readFileSync(path.join(calDir, 'data.json'), 'utf8'), '{"mine":true}\n');
+
+  const ardhData = JSON.parse(fs.readFileSync(pluginFile(vault, 'advanced-rename-and-delete-handler', 'data.json'), 'utf8'));
+  assert.equal(ardhData.shouldHandleRenames, true, 'missing seeded settings are still seeded');
+  assert.equal(fs.readFileSync(startupDest, 'utf8'), '// my edited startup script\n');
+
+  // Present (even diverged) seeded settings are not drift in check mode.
+  const checked = await deployVaultConfig(vault, { check: true, fetch: makeFakeFetch() });
+  assert.equal(checked.status, 'ok', JSON.stringify(checked));
+});
+
+test('Linter data.json is always enforced, including in check mode', async (t) => {
+  const vault = tmpVault(t);
+  await deployVaultConfig(vault, { fetch: makeFakeFetch() });
+  fs.writeFileSync(pluginFile(vault, 'obsidian-linter', 'data.json'), '{"stale":true}\n', 'utf8');
+
+  const checked = await deployVaultConfig(vault, { check: true, fetch: makeFakeFetch() });
+  assert.equal(checked.status, 'drift');
+  assert.ok(checked.drifts.includes('plugins/obsidian-linter/data.json'));
+  assert.equal(fs.readFileSync(pluginFile(vault, 'obsidian-linter', 'data.json'), 'utf8'), '{"stale":true}\n', 'check mode writes nothing');
+
+  const applied = await deployVaultConfig(vault, { fetch: makeFakeFetch() });
+  assert.equal(applied.status, 'changed');
+  assert.equal(fs.readFileSync(pluginFile(vault, 'obsidian-linter', 'data.json'), 'utf8'), fs.readFileSync(CANONICAL_RULES, 'utf8'));
+});
+
+test('a download failure names the plugin and URL, seeds the rest, and reports fail', async (t) => {
+  const vault = tmpVault(t);
+  const fetchFn = makeFakeFetch({ failPlugin: 'notebook-navigator' });
+  const res = await deployVaultConfig(vault, { fetch: fetchFn });
+  assert.equal(res.status, 'fail');
+  assert.equal(res.errors.length, 1);
+  assert.equal(res.errors[0].plugin, 'notebook-navigator');
+  assert.match(res.errors[0].message, /notebook-navigator/);
+  assert.match(res.errors[0].message, /https:\/\/github\.com\/johansan\/notebook-navigator\/releases\/latest\/download\//);
+  assert.equal(fs.existsSync(pluginFile(vault, 'notebook-navigator', 'manifest.json')), false);
+  // Everything else still seeded, and community-plugins.json still written.
+  assert.equal(fs.existsSync(pluginFile(vault, 'obsidian-linter', 'manifest.json')), true);
+  assert.equal(fs.existsSync(pluginFile(vault, 'fix-require-modules', 'manifest.json')), true);
+  const community = JSON.parse(fs.readFileSync(path.join(vault, '.obsidian', 'community-plugins.json'), 'utf8'));
+  assert.ok(community.includes('notebook-navigator'));
+});
+
+test('a thrown fetch error is reported the same way', async (t) => {
+  const vault = tmpVault(t);
+  const res = await deployVaultConfig(vault, { fetch: makeFakeFetch({ throwFor: ['obsidian-linter'] }) });
+  assert.equal(res.status, 'fail');
+  assert.equal(res.errors[0].plugin, 'obsidian-linter');
+  assert.match(res.errors[0].message, /platers\/obsidian-linter\/releases\/latest\/download\//);
+  assert.equal(fs.existsSync(pluginFile(vault, 'obsidian-linter', 'manifest.json')), false);
+  assert.equal(fs.existsSync(pluginFile(vault, 'notebook-navigator', 'manifest.json')), true);
+});
+
+test('a downloaded manifest with the wrong id is refused and nothing is installed for that plugin', async (t) => {
+  const vault = tmpVault(t);
+  const fetchFn = makeFakeFetch({ manifestIdFor: { 'advanced-rename-and-delete-handler': 'somebody-else' } });
+  const res = await deployVaultConfig(vault, { fetch: fetchFn });
+  assert.equal(res.status, 'fail');
+  assert.equal(res.errors[0].plugin, 'advanced-rename-and-delete-handler');
+  assert.match(res.errors[0].message, /somebody-else/);
+  assert.equal(fs.existsSync(pluginFile(vault, 'advanced-rename-and-delete-handler', 'manifest.json')), false);
+  assert.equal(fs.existsSync(pluginFile(vault, 'advanced-rename-and-delete-handler', 'main.js')), false);
+  assert.equal(fs.existsSync(pluginFile(vault, 'notebook-navigator', 'manifest.json')), true);
+});
+
+test('a missing required asset (main.js 404) installs nothing for that plugin', async (t) => {
+  const vault = tmpVault(t);
+  const fetchFn = makeFakeFetch({ failPlugin: 'fix-require-modules', failAssets: ['main.js'], failStatus: 404 });
+  const res = await deployVaultConfig(vault, { fetch: fetchFn });
+  assert.equal(res.status, 'fail');
+  assert.equal(res.errors[0].plugin, 'fix-require-modules');
+  assert.match(res.errors[0].message, /main\.js/);
+  assert.equal(fs.existsSync(pluginFile(vault, 'fix-require-modules', 'manifest.json')), false);
+  assert.equal(fs.existsSync(pluginFile(vault, 'fix-require-modules', 'main.js')), false);
+});
+
+test('every vault is treated the same (no special vault is refused or skipped)', async (t) => {
+  const vault = tmpVault(t);
+  const nested = path.join(vault, 'Anything');
+  fs.mkdirSync(nested, { recursive: true });
+  const res = await deployVaultConfig(nested, { fetch: makeFakeFetch() });
+  assert.equal(res.status, 'changed', JSON.stringify(res.errors));
+  assert.equal(fs.existsSync(pluginFile(nested, 'obsidian-linter', 'data.json')), true);
 });

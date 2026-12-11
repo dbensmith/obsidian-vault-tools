@@ -15,7 +15,7 @@
 //                                once on a scratch note in a temporary vault
 //       3. Desktop Sync (CLI)    refuse if `ob` is linked; verify Obsidian CLI + desktop Sync status
 //                                per vault (printing exact one-time in-app connect steps if disconnected);
-//                                deploy Linter + B1-safe plugins & sync canonical Linter rules
+//                                seed missing plugins & sync canonical Linter rules
 //
 //   - headless (explicit opt-in / servers without GUI):
 //       1. Linter fallback deps
@@ -488,26 +488,38 @@ async function disconnectDesktopSync(cOrVault, vOrOpts, openVaults = appOpenVaul
   return { status: 'disconnected', disconnectedNow: true };
 }
 
-function deployPluginsForVault(v, opts = {}) {
+// Plugin deployment opts: everything the caller was given (notably an
+// injected fetch in tests, or a plugins config path) plus any explicit
+// pluginDeployOpts, with the caller's check flag winning last.
+function pluginDeployOptsFor(opts = {}, extra = {}) {
+  const { pluginDeployOpts, ...rest } = opts || {};
+  return { ...rest, ...(pluginDeployOpts || {}), ...extra };
+}
+
+async function deployPluginsForVault(v, opts = {}) {
   const checkOnly = opts.check ?? CHECK;
   const name = `Plugins ${v.folder}`;
   if (!fs.existsSync(v.path)) {
     step(name, checkOnly ? 'drift' : 'fail', `vault directory missing (${v.path})`);
-    return { status: checkOnly ? 'drift' : 'fail', changes: [], drifts: ['vault missing'] };
+    return { status: checkOnly ? 'drift' : 'fail', changes: [], drifts: ['vault missing'], errors: [] };
   }
   try {
     const { deployVaultConfig } = require('./obsidian-plugins/deploy.cjs');
-    const res = deployVaultConfig(v.path, { check: checkOnly, ...opts });
+    const res = await deployVaultConfig(v.path, { ...opts, check: checkOnly });
+    const firstError = res.errors && res.errors[0] ? (res.errors[0].message || String(res.errors[0])) : '';
     const detail = res.status === 'ok'
-      ? 'Linter + B1-safe plugins & app.json up to date'
+      ? 'plugins seeded & up to date, Linter rules & app.json up to date'
       : res.status === 'drift'
-        ? `${res.drifts.length} file(s) differ: ${res.drifts.slice(0, 4).join(', ')}`
-        : `${res.changes.length} file(s) deployed`;
+        ? `${res.drifts.length} file(s) missing/differ: ${res.drifts.slice(0, 4).join(', ')}`
+        : res.status === 'fail'
+          ? `${res.errors.length} plugin(s) failed to seed: ${firstError}`
+          : `${res.changes.length} file(s) deployed`;
     step(name, res.status, detail);
     return res;
   } catch (err) {
-    step(name, 'fail', err && err.message ? err.message : String(err));
-    return { status: 'fail', changes: [], drifts: [] };
+    const message = err && err.message ? err.message : String(err);
+    step(name, 'fail', message);
+    return { status: 'fail', changes: [], drifts: [], errors: [{ message }] };
   }
 }
 
@@ -771,7 +783,7 @@ async function desktopSync(c = require('./obsidian-sync/common.cjs'), openVaults
     }
 
     for (const v of cfg.vaults) {
-      deployPluginsForVault(v, { check: checkOnly, ...(opts.pluginDeployOpts || {}) });
+      await deployPluginsForVault(v, pluginDeployOptsFor(opts, { check: checkOnly }));
     }
   }
 }
@@ -848,13 +860,13 @@ async function syncVault(c, cfg, v, remoteList, openVaults = appOpenVaults(), op
   if (c.obLinked(v)) {
     if (checkOnly) {
       step(name, 'ok', `linked (${v.path})`);
-      if (!opts.skipPluginDeploy) deployPluginsForVault(v, { check: true, ...(opts.pluginDeployOpts || {}) });
+      if (!opts.skipPluginDeploy) await deployPluginsForVault(v, pluginDeployOptsFor(opts, { check: true }));
       return;
     }
     const r = applySyncConfig(c, cfg, v, v.sync.mode);
     step(name, r.status === 0 ? 'ok' : 'fail', r.status === 0 ? `linked, settings applied (${v.path})` : r.out.slice(0, 300));
     if (r.status === 0 && !opts.skipPluginDeploy) {
-      deployPluginsForVault(v, opts.pluginDeployOpts);
+      await deployPluginsForVault(v, pluginDeployOptsFor(opts, { check: checkOnly }));
     }
     return;
   }
@@ -876,7 +888,7 @@ async function syncVault(c, cfg, v, remoteList, openVaults = appOpenVaults(), op
   r = applySyncConfig(c, cfg, v, v.sync.mode);
   step(name, r.status === 0 ? 'changed' : 'fail', r.status === 0 ? `linked, downloaded, mode ${v.sync.mode} (${v.path})` : r.out.slice(0, 300));
   if (r.status === 0 && !opts.skipPluginDeploy) {
-    deployPluginsForVault(v, opts.pluginDeployOpts);
+    await deployPluginsForVault(v, pluginDeployOptsFor(opts, { check: checkOnly }));
   }
 }
 
@@ -1018,6 +1030,7 @@ module.exports = {
   assertDesktopSyncDisconnected,
   disconnectDesktopSync,
   deployPluginsForVault,
+  pluginDeployOptsFor,
   desktopSync,
   syncVault,
   headlessSync,

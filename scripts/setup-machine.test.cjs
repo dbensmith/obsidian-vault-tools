@@ -298,7 +298,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
     assert.equal(calls.some((c) => c[0] === 'ob' && c[1] === 'sync-config'), true);
   });
 
-  it('deploys Linter + B1-safe plugins and app.json to a vault AFTER first download', async () => {
+  it('seeds missing plugins and app.json to a vault AFTER first download', async () => {
     const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-deploy-test-'));
     try {
       const testVault = { ...vault, folder: 'Notes', path: tmpVaultDir };
@@ -311,6 +311,26 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
         },
         obLinked: () => false,
       };
+      // Fake fetch for plugin seeding: serves latest-release assets for
+      // whichever repos config/plugins.json lists (no network in tests).
+      const pluginsFile = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'plugins.json'), 'utf8'));
+      const idByRepo = new Map(pluginsFile.plugins.map((p) => [p.repo, p.id]));
+      const fakeFetch = async (url) => {
+        const m = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/releases\/latest\/download\/(.+)$/.exec(String(url));
+        assert.ok(m, `unexpected fetch URL: ${url}`);
+        const id = idByRepo.get(m[1]);
+        assert.ok(id, `unknown repo in fetch URL: ${url}`);
+        const body = m[2] === 'manifest.json'
+          ? `${JSON.stringify({ id, version: '9.9.9', isDesktopOnly: false })}\n`
+          : `// fake ${id} ${m[2]}\n`;
+        const buf = Buffer.from(body, 'utf8');
+        return {
+          status: 200,
+          ok: true,
+          arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+          text: async () => buf.toString('utf8'),
+        };
+      };
 
       await assert.doesNotReject(() =>
         syncVault(mockCommon, cfg, testVault, '"Notes"', [path.resolve(tmpVaultDir)], {
@@ -319,16 +339,21 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
           sleep: async () => {},
           isRunning: () => true,
           skipWin32Minimize: true,
+          fetch: fakeFetch,
         })
       );
 
       // Verify first download happened before plugin deployment completed
       assert.equal(order.some((c) => c[0] === 'ob' && c[1] === 'sync'), true);
-      // Canonical Linter rules are deployed; the Linter bundle itself is installed by Obsidian.
+      // Missing plugins are seeded (Linter included) and canonical Linter
+      // rules are deployed.
+      assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'obsidian-linter', 'main.js')), true);
       assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'obsidian-linter', 'data.json')), true);
       assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'obsidian-custom-attachment-location', 'data.json')), true);
       assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'advanced-rename-and-delete-handler', 'data.json')), true);
       assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'notebook-navigator', 'main.js')), true);
+      assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'fix-require-modules', 'manifest.json')), true);
+      assert.equal(fs.existsSync(path.join(tmpVaultDir, 'scripts', 'codescript-toolkit', 'update-plugins-startup.js')), true);
     } finally {
       fs.rmSync(tmpVaultDir, { recursive: true, force: true });
     }
