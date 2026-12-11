@@ -74,6 +74,39 @@ test('rules-sync --check reports drift without writing, and defaults to the repo
   }
 });
 
+test('rules-sync treats formatting-only Linter differences as ok and never rewrites them', async () => {
+  const tmp = tmpDir('rules-sync-format-');
+  try {
+    const vault = path.join(tmp, 'Notes');
+    fs.mkdirSync(path.join(vault, path.dirname(LINTER_DATA_REL)), { recursive: true });
+
+    const canonicalFile = path.join(tmp, 'canonical-data.json');
+    const canonical = '{"a":1,"b":{"x":1,"y":2}}\n';
+    // Same value as canonical, different bytes: 4-space indent, keys
+    // reordered at both levels, no trailing newline.
+    const vaultCopy = JSON.stringify({ b: { y: 2, x: 1 }, a: 1 }, null, 4);
+    fs.writeFileSync(canonicalFile, canonical, 'utf8');
+    fs.writeFileSync(path.join(vault, LINTER_DATA_REL), vaultCopy, 'utf8');
+
+    const cfg = { vaults: [{ folder: 'Notes', path: vault }] };
+    const chk = checkLinterRulesSync(cfg, { canonicalPath: canonicalFile });
+    assert.deepEqual(chk.results.map((r) => [r.folder, r.status]), [['Notes', 'ok']]);
+
+    const res = await syncLinterRules(cfg, { canonicalPath: canonicalFile });
+    assert.equal(res.status, 'ok');
+    assert.deepEqual(res.diverged, []);
+    assert.deepEqual(res.missing, []);
+    assert.deepEqual(res.pushed, []);
+    assert.equal(
+      fs.readFileSync(path.join(vault, LINTER_DATA_REL), 'utf8'),
+      vaultCopy,
+      'push mode leaves a value-equal (formatting-only) copy byte-for-byte alone',
+    );
+  } finally {
+    cleanupDir(tmp);
+  }
+});
+
 test('rules-sync reports vault-missing and throws on a missing canonical file', async () => {
   const tmp = tmpDir('rules-sync-missing-');
   try {

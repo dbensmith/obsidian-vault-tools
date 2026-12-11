@@ -427,3 +427,116 @@ test('startup script seeds at the vault own startupScriptPath under modulesRoot,
     'no second copy at the seeded default destination',
   );
 });
+
+test('managed JSON: an unrelated app.json key survives deploy in the file style, and a second run is ok with zero writes', async (t) => {
+  const vault = tmpVault(t);
+  const obsDir = path.join(vault, '.obsidian');
+  fs.mkdirSync(obsDir, { recursive: true });
+  const appPath = path.join(obsDir, 'app.json');
+  const communityPath = path.join(obsDir, 'community-plugins.json');
+  const unrelated = { deep: [1, 2], label: 'keep-me' };
+  // Obsidian-style managed files with a non-default style: 4-space
+  // indent, no trailing newline (app.json), compact (community).
+  fs.writeFileSync(
+    appPath,
+    JSON.stringify({ unrelatedSetting: unrelated, readableLineLength: false }, null, 4),
+    'utf8',
+  );
+  fs.writeFileSync(communityPath, '["custom-other"]', 'utf8');
+
+  const first = await deployVaultConfig(vault, { fetch: makeFakeFetch() });
+  assert.equal(first.status, 'changed', JSON.stringify(first.errors));
+
+  const appText = fs.readFileSync(appPath, 'utf8');
+  const appJson = JSON.parse(appText);
+  assert.deepEqual(appJson.unrelatedSetting, unrelated, 'unrelated app.json key (and its nested value) survives deploy');
+  assert.deepEqual(Object.keys(appJson)[0], 'unrelatedSetting', 'unrelated keys keep their original position');
+  assert.equal(appJson.readableLineLength, false);
+  for (const [k, v] of Object.entries(B1_SAFE_APP_SETTINGS)) {
+    assert.equal(appJson[k], v, `app.json.${k} mismatch`);
+  }
+  assert.ok(appText.startsWith('{\n    "unrelatedSetting"'), 'the existing 4-space indent style is kept when writing app.json');
+  assert.equal(appText.endsWith('\n'), false, 'the existing absent trailing newline is kept when writing app.json');
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(communityPath, 'utf8')),
+    ['custom-other', ...REQUIRED_COMMUNITY_PLUGINS],
+    'community-plugins.json unions the configured ids after existing entries',
+  );
+
+  // Zero writes on later runs: bytes AND mtimes must not move, in check
+  // mode or apply mode. Sentinel mtimes make a rewrite visible even if
+  // the rewritten bytes happened to be identical.
+  const watched = [appPath, communityPath, pluginFile(vault, 'obsidian-linter', 'data.json')];
+  const sentinel = new Date('2001-02-03T04:05:06.000Z');
+  for (const file of watched) fs.utimesSync(file, sentinel, sentinel);
+  const before = watched.map((file) => ({ file, bytes: fs.readFileSync(file), mtimeMs: fs.statSync(file).mtimeMs }));
+
+  const checkedFetch = makeFakeFetch();
+  const checked = await deployVaultConfig(vault, { check: true, fetch: checkedFetch });
+  assert.equal(checked.status, 'ok', JSON.stringify(checked));
+  assert.deepEqual(checked.changes, []);
+  assert.deepEqual(checked.drifts, []);
+  assert.deepEqual(checkedFetch.calls, []);
+
+  const secondFetch = makeFakeFetch();
+  const second = await deployVaultConfig(vault, { fetch: secondFetch });
+  assert.equal(second.status, 'ok', JSON.stringify(second));
+  assert.deepEqual(second.changes, [], 'second run reports no changes');
+  assert.deepEqual(second.drifts, []);
+  assert.deepEqual(second.errors, []);
+  assert.deepEqual(secondFetch.calls, [], 'second run downloads nothing');
+
+  for (const { file, bytes, mtimeMs } of before) {
+    assert.ok(fs.readFileSync(file).equals(bytes), `${path.basename(file)} bytes untouched by check + second run`);
+    assert.equal(fs.statSync(file).mtimeMs, mtimeMs, `${path.basename(file)} not rewritten by check + second run (mtime unchanged)`);
+  }
+});
+
+test('Linter data.json: formatting-only differences are ok and untouched; a value difference is replaced with the canonical bytes', async (t) => {
+  const vault = tmpVault(t);
+  await deployVaultConfig(vault, { fetch: makeFakeFetch() });
+  const targetPath = pluginFile(vault, 'obsidian-linter', 'data.json');
+  const canonical = JSON.parse(fs.readFileSync(CANONICAL_RULES, 'utf8'));
+
+  // Same value, different bytes: compact single line, no trailing newline.
+  const compact = JSON.stringify(canonical);
+  assert.notEqual(compact, fs.readFileSync(CANONICAL_RULES, 'utf8'));
+  fs.writeFileSync(targetPath, compact, 'utf8');
+
+  const checked = await deployVaultConfig(vault, { check: true, fetch: makeFakeFetch() });
+  assert.equal(checked.status, 'ok', JSON.stringify(checked));
+  const applied = await deployVaultConfig(vault, { fetch: makeFakeFetch() });
+  assert.equal(applied.status, 'ok', JSON.stringify(applied));
+  assert.equal(fs.readFileSync(targetPath, 'utf8'), compact, 'formatting-only Linter copy is left byte-for-byte alone');
+
+  // A diverged VALUE is still enforced wholesale with canonical bytes.
+  fs.writeFileSync(targetPath, `${JSON.stringify({ ...canonical, staleExtraKey: true }, null, 2)}\n`, 'utf8');
+  const divergedCheck = await deployVaultConfig(vault, { check: true, fetch: makeFakeFetch() });
+  assert.equal(divergedCheck.status, 'drift');
+  assert.ok(divergedCheck.drifts.includes('plugins/obsidian-linter/data.json'));
+  const divergedApply = await deployVaultConfig(vault, { fetch: makeFakeFetch() });
+  assert.equal(divergedApply.status, 'changed');
+  assert.equal(fs.readFileSync(targetPath, 'utf8'), fs.readFileSync(CANONICAL_RULES, 'utf8'));
+});
+
+test('wrong-shaped app.json and community-plugins.json fail closed and are left untouched', async (t) => {
+  const appVault = tmpVault(t);
+  const appObsDir = path.join(appVault, '.obsidian');
+  fs.mkdirSync(appObsDir, { recursive: true });
+  fs.writeFileSync(path.join(appObsDir, 'app.json'), '["not-an-object"]', 'utf8');
+  await assert.rejects(
+    () => deployVaultConfig(appVault, { fetch: makeFakeFetch() }),
+    /Cannot merge .*app\.json: expected a JSON object/,
+  );
+  assert.equal(fs.readFileSync(path.join(appObsDir, 'app.json'), 'utf8'), '["not-an-object"]');
+
+  const communityVault = tmpVault(t);
+  const communityObsDir = path.join(communityVault, '.obsidian');
+  fs.mkdirSync(communityObsDir, { recursive: true });
+  fs.writeFileSync(path.join(communityObsDir, 'community-plugins.json'), '{"not":"an array"}', 'utf8');
+  await assert.rejects(
+    () => deployVaultConfig(communityVault, { fetch: makeFakeFetch() }),
+    /Cannot merge .*community-plugins\.json: expected a JSON array of plugin ids/,
+  );
+  assert.equal(fs.readFileSync(path.join(communityObsDir, 'community-plugins.json'), 'utf8'), '{"not":"an array"}');
+});

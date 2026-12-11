@@ -12,7 +12,15 @@
 //     startup script keeps installed plugins current inside Obsidian.
 //     This repo carries no plugin bundles and pins no version or checksum.
 //   - obsidian-linter data.json: this repo's canonical rules
-//     (rules/obsidian-linter/data.json), always enforced.
+//     (rules/obsidian-linter/data.json), always enforced -- the ONE
+//     exception to the managed-JSON merge below: it is replaced
+//     wholesale with the canonical file's bytes, but compared by value
+//     first, so a formatting-only difference is not drift.
+//   - app.json / community-plugins.json: updated through the shared
+//     managed-JSON helper (lib/managed-json.cjs) -- app.json deep-merges
+//     the B1-safe settings below, community-plugins.json unions the
+//     configured plugin ids, and unrelated Obsidian/plugin settings are
+//     never lost, reordered, or churned (value-equal files untouched).
 //   - config/plugin-data/<id>.json: tracked settings for other plugins,
 //     seeded only when the vault has no data.json for that plugin yet.
 //   - config/codescript-toolkit/update-plugins-startup.js: the CodeScript
@@ -32,6 +40,7 @@ const path = require('node:path');
 const util = require('node:util');
 const configLib = require('../lib/config.cjs');
 const fsLib = require('../lib/fs.cjs');
+const managedJson = require('../lib/managed-json.cjs');
 
 const REPO_ROOT = configLib.REPO_ROOT;
 const CANONICAL_RULES_DATA = configLib.CANONICAL_RULES_DATA;
@@ -110,9 +119,14 @@ function seedFileBytes(destPath, contentBuf, { check = false } = {}) {
 // deployVaultConfig (via the plugins step) and rules-sync.cjs both go
 // through here so desktop setup writes each data.json exactly once.
 // Returns the pre-write state: 'ok' when the vault copy already matches
-// the canonical bytes, 'missing' when there is no vault copy, 'diverged'
-// when it differs, and 'vault-missing' when the vault directory itself
-// does not exist. With check:false a missing/diverged copy is pushed.
+// the canonical rules BY VALUE (formatting alone -- indent, key order,
+// trailing newline -- is not drift and leaves the bytes untouched),
+// 'missing' when there is no vault copy, 'diverged' when its value
+// differs, and 'vault-missing' when the vault directory itself does not
+// exist. With check:false a missing/diverged copy is pushed, writing
+// the canonical file's bytes exactly (this file is the one wholesale
+// exception to the managed-JSON merge: the canonical rules replace the
+// vault copy outright, they never merge into it).
 // A missing canonical file always throws (fail closed): silently keeping
 // a stale vault copy is how divergent rules survive.
 // The one owner of "read the canonical Linter rules": a missing file always
@@ -125,13 +139,35 @@ function readCanonicalRules(canonicalPath = CANONICAL_RULES_DATA) {
   }
 }
 
+// Value equality for two JSON texts/buffers: both must parse and be
+// deep-equal. Unparseable input compares unequal here (the caller falls
+// back to byte equality, then to replacing a diverged copy wholesale).
+function jsonBuffersValueEqual(a, b) {
+  try {
+    return util.isDeepStrictEqual(
+      JSON.parse(Buffer.from(a).toString('utf8')),
+      JSON.parse(Buffer.from(b).toString('utf8')),
+    );
+  } catch {
+    return false;
+  }
+}
+
 function deployLinterRules(targetVaultDir, { check = false, canonicalPath = CANONICAL_RULES_DATA, canonicalBuf } = {}) {
   const targetPath = path.join(targetVaultDir, LINTER_DATA_REL);
   if (!fs.existsSync(targetVaultDir)) return { status: 'vault-missing', targetPath };
-  const canonical = canonicalBuf === undefined ? readCanonicalRules(canonicalPath) : canonicalBuf;
+  const canonicalRaw = canonicalBuf === undefined ? readCanonicalRules(canonicalPath) : canonicalBuf;
+  const canonical = Buffer.isBuffer(canonicalRaw) ? canonicalRaw : Buffer.from(String(canonicalRaw), 'utf8');
   const existed = fs.existsSync(targetPath);
-  const res = fsLib.writeTextIfChanged(targetPath, canonical, { check: Boolean(check) });
-  const status = res === 'unchanged' ? 'ok' : existed ? 'diverged' : 'missing';
+  if (existed) {
+    let vaultBuf = null;
+    try { vaultBuf = fs.readFileSync(targetPath); } catch { vaultBuf = null; }
+    if (vaultBuf && (vaultBuf.equals(canonical) || jsonBuffersValueEqual(vaultBuf, canonical))) {
+      return { status: 'ok', targetPath };
+    }
+  }
+  const status = existed ? 'diverged' : 'missing';
+  if (!check) fsLib.writeAtomic(targetPath, canonical);
   return { status, targetPath };
 }
 
@@ -258,7 +294,8 @@ function toBuffer(value) {
 
 /**
  * Seed missing plugins + seeded settings, enforce the canonical Linter
- * rules, and merge community-plugins.json / app.json in a target vault.
+ * rules, and managed-merge community-plugins.json / app.json in a
+ * target vault (only the keys this tool owns change; see step 5/6).
  * Every vault is treated the same; there is no special source vault.
  * A download failure seeds everything else it can and is reported in
  * `errors` (with status 'fail'); the caller continues with other
@@ -310,11 +347,6 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
   const seededPlugins = [];
   const presentPlugins = [];
 
-  const applyFile = (destPath, buf, label) => {
-    const res = fsLib.writeTextIfChanged(destPath, buf, { check });
-    if (res === 'changed') changes.push(label);
-    else if (res === 'drift') drifts.push(label);
-  };
   const seedFile = (destPath, buf, label) => {
     const res = seedFileBytes(destPath, buf, { check });
     if (res === 'changed') changes.push(label);
@@ -404,50 +436,30 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
     }
   }
 
-  // Merged JSON files are compared by value, not bytes: Obsidian rewrites
-  // them in its own format (no trailing newline), which is not drift.
-  const applyMergedJson = (file, info, merged, label) => {
-    if (info.exists && !info.parseError && util.isDeepStrictEqual(info.parsed, merged)) return;
-    applyFile(file, Buffer.from(fsLib.serializeJson(merged), 'utf8'), label);
-  };
+  // 5. community-plugins.json and 6. app.json are the managed-JSON files:
+  //    both go through the one shared helper (lib/managed-json.cjs, the
+  //    applyManagedJson in lib/fs.cjs), compared by value so Obsidian's
+  //    own rewrite format (indent/key order/no trailing newline) is
+  //    never churned, and written back in the existing file's style.
+  //    A malformed or wrong-shaped existing file throws instead of being
+  //    silently replaced (the user's settings are never discarded); the
+  //    `expected` wording keeps those long-standing error messages.
 
   // 5. community-plugins.json (idempotent union preserving existing plugins).
-  //    A malformed or wrong-shaped existing file throws instead of being
-  //    silently replaced (the user's plugin list is never discarded).
   const communityPath = path.join(obsidianDir, 'community-plugins.json');
-  let community = [];
-  const communityInfo = fsLib.tryReadJson(communityPath);
-  if (communityInfo.exists) {
-    if (communityInfo.parseError) {
-      throw new Error(`Cannot parse JSON in ${communityPath}: ${communityInfo.parseError}`);
-    }
-    if (!Array.isArray(communityInfo.parsed)) {
-      throw new Error(`Cannot merge ${communityPath}: expected a JSON array of plugin ids`);
-    }
-    community = communityInfo.parsed;
-  }
-  const mergedCommunity = [...community];
-  for (const id of pluginIds) {
-    if (!mergedCommunity.includes(id)) mergedCommunity.push(id);
-  }
-  applyMergedJson(communityPath, communityInfo, mergedCommunity, 'community-plugins.json');
+  const communityRes = managedJson.applyManagedJson(communityPath, pluginIds, {
+    check,
+    arrayMode: 'union',
+    expected: 'a JSON array of plugin ids',
+  });
+  if (communityRes.status === 'changed') changes.push('community-plugins.json');
+  else if (communityRes.status === 'drift') drifts.push('community-plugins.json');
 
-  // 6. app.json (merge B1-safe settings while preserving unrelated keys).
-  //    Same fail-closed rule as step 5 for malformed/wrong-shaped files.
+  // 6. app.json (deep-merge the B1-safe settings over the existing keys).
   const appJsonPath = path.join(obsidianDir, 'app.json');
-  let appJson = {};
-  const appInfo = fsLib.tryReadJson(appJsonPath);
-  if (appInfo.exists) {
-    if (appInfo.parseError) {
-      throw new Error(`Cannot parse JSON in ${appJsonPath}: ${appInfo.parseError}`);
-    }
-    if (!appInfo.parsed || typeof appInfo.parsed !== 'object' || Array.isArray(appInfo.parsed)) {
-      throw new Error(`Cannot merge ${appJsonPath}: expected a JSON object`);
-    }
-    appJson = appInfo.parsed;
-  }
-  const mergedAppJson = { ...appJson, ...B1_SAFE_APP_SETTINGS };
-  applyMergedJson(appJsonPath, appInfo, mergedAppJson, 'app.json');
+  const appRes = managedJson.applyManagedJson(appJsonPath, B1_SAFE_APP_SETTINGS, { check });
+  if (appRes.status === 'changed') changes.push('app.json');
+  else if (appRes.status === 'drift') drifts.push('app.json');
 
   return {
     status: errors.length ? 'fail' : drifts.length ? 'drift' : changes.length ? 'changed' : 'ok',
