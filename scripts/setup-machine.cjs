@@ -554,6 +554,10 @@ async function desktopSync(c = require('./obsidian-sync/common.cjs'), openVaults
     if (desktop.status === 'connected') {
       const remoteLabel = desktop.vaultName || v.remoteVault;
       step(name, 'ok', `desktop Sync connected (${remoteLabel})`);
+    } else if (check && desktop.status === 'unknown') {
+      // Check mode never opens a vault, so an unopened vault is unverified,
+      // not disconnected.
+      step(name, 'skip', `${desktop.reason}, so Sync was not checked; \`mise run setup\` opens it and verifies`);
     } else {
       const e2eHint = e2eeConfigured(v, opts) ? ` using the E2E password from 1Password (env var ${secretsLib.e2eeSecretName(v.folder)})` : '';
       const oneTimeStep = `In Obsidian, open vault "${v.folder}" → Settings → Sync → Connect to remote vault "${v.remoteVault}"${e2eHint}`;

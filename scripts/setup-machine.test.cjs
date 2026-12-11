@@ -511,6 +511,72 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
     assert.equal(calls.some((c) => c[0].includes('Obsidian') && c.includes('vault=Notes')), true);
   });
 
+  it('desktopSync check mode skips (not drift) a vault that is not open; apply mode still tries to open it and reports drift', async () => {
+    const { reporter } = require('./setup-machine.cjs');
+    const vault = {
+      folder: 'Notes',
+      remoteVault: 'Notes',
+      path: path.resolve('C:\\Users\\user\\Obsidian\\Notes'),
+      sync: { configs: ['app', 'community-plugin', 'community-plugin-data'] },
+    };
+    const cfg = { rootPath: path.resolve('C:\\Users\\user\\Obsidian'), vaults: [vault] };
+
+    async function runDesktopSync(check) {
+      const calls = [];
+      let openAttempts = 0;
+      const mockCommon = {
+        obLinked: () => false,
+        run: (cmd, args) => {
+          calls.push([cmd, ...(args || [])]);
+          return { status: 1, out: 'fake CLI must not be invoked for a vault that is not open' };
+        },
+      };
+      const lines = [];
+      reporter.reset();
+      const originalLog = console.log;
+      console.log = (m) => lines.push(String(m));
+      try {
+        await withConfig(cfg, (cfgOpts) => desktopSync(mockCommon, [], {
+          check,
+          cliPath: 'C:\\Fake\\Obsidian.com',
+          obsJson: { cli: true, vaults: { id1: { path: vault.path, open: false } } },
+          skipPluginDeploy: true,
+          isRunning: () => true,
+          skipWin32Minimize: true,
+          secrets: { getSecret: () => null },
+          openVault: () => { openAttempts += 1; return { status: 1, out: 'cannot open (fake)' }; },
+          ...cfgOpts,
+        }));
+      } finally {
+        console.log = originalLog;
+      }
+      return { lines, counts: reporter.counts(), calls, openAttempts };
+    }
+
+    // Check mode never opens a vault, so a vault that is not open (desktop
+    // status unknown) is unverified: a skip step, not drift.
+    const checked = await runDesktopSync(true);
+    const checkedLine = checked.lines.find((l) => l.includes('Vault Notes'));
+    assert.ok(checkedLine, checked.lines.join('\n'));
+    assert.match(checkedLine, /^\[skip {3}\] Vault Notes — .*is not open in the Obsidian desktop app.*Sync was not checked/);
+    assert.equal(checked.counts.skip, 1, checked.lines.join('\n'));
+    assert.equal(checked.counts.drift, 0, checked.lines.join('\n'));
+    assert.equal(checked.openAttempts, 0, 'check mode never opens a vault');
+    assert.deepEqual(checked.calls, []);
+
+    // Apply mode is unchanged: it tries to open the vault, and the still
+    // unknown status is reported as drift with the one-time connect step.
+    const applied = await runDesktopSync(false);
+    const appliedLine = applied.lines.find((l) => l.includes('Vault Notes'));
+    assert.ok(appliedLine, applied.lines.join('\n'));
+    assert.match(appliedLine, /^\[DRIFT {2}\] Vault Notes — .*is not open in the Obsidian desktop app.*One-time step: In Obsidian, open vault "Notes"/);
+    assert.match(appliedLine, /Connect to remote vault "Notes"/);
+    assert.equal(applied.counts.drift, 1, applied.lines.join('\n'));
+    assert.equal(applied.counts.skip, 0, applied.lines.join('\n'));
+    assert.equal(applied.openAttempts, 1, 'apply mode still tries to open the vault');
+    assert.deepEqual(applied.calls, []);
+  });
+
   it('verifyAgentHooks writes hooks for a fake HOME and is idempotent', () => {
     const home = tmpDir('setup-home-');
     try {
