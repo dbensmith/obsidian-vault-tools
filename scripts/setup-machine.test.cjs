@@ -9,38 +9,28 @@ const {
   assertDesktopSyncDisconnected,
   disconnectDesktopSync,
   desktopSync,
-  isAbsoluteHookCommand,
-  testHookCommandOnScratchNote,
   parseHarnessFlag,
   verifyAgentHooks,
-  resolveNodePath,
+  waitForVaultReady,
   syncVault,
   headlessSync,
 } = require('./setup-machine.cjs');
 const common = require('./obsidian-sync/common.cjs');
-const { createSecrets, parseSecretsTemplate } = require('./lib/secrets.cjs');
+const { createSecrets } = require('./lib/secrets.cjs');
+const { resolveNode } = require('./lib/process.cjs');
+const { fakeRunBatch, tmpDir, cleanupDir, collectLogs } = require('./lib/test-helpers.cjs');
 const {
   ensureGitHooksPath,
   ensureLocalConfig,
   resolveE2eeBatch,
 } = require('./setup-machine.cjs');
 
-// Fake one-process `op run` batch runner for secrets tests: resolves the
-// references in the temp env file from a table, helper-JSON shaped.
-function fakeRunBatch(table, calls) {
-  return (tmpFile, names) => {
-    if (calls) calls.push({ tmpFile, names: [...names] });
-    const parsed = parseSecretsTemplate(fs.readFileSync(tmpFile, 'utf8'));
-    const out = {};
-    for (const n of names) out[n] = table[parsed[n]] === undefined ? null : table[parsed[n]];
-    return { status: 0, out: JSON.stringify(out) };
-  };
-}
-
+// Fake `op run` batch runners come from lib/test-helpers fakeRunBatch
+// ({byRef, calls} object spec); see the resolveE2eeBatch tests below.
 function captureSteps(fn) {
-  const lines = [];
+  const { lines, log } = collectLogs();
   const orig = console.log;
-  console.log = (m) => lines.push(String(m));
+  console.log = log;
   try { return { result: fn(), lines }; } finally { console.log = orig; }
 }
 const isObsCli = (cmd) => /(?:^|[/\\])Obsidian\.com$/i.test(cmd) || /(?:^|[/\\])obsidian$/i.test(cmd);
@@ -146,7 +136,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
   });
 
   it('disconnectDesktopSync calls unsetup(), re-verifies => false, and does not modify core-plugins.json', async () => {
-    const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-disc-test-'));
+    const tmpVaultDir = tmpDir('setup-vault-');
     try {
       const obsidianDir = path.join(tmpVaultDir, '.obsidian');
       fs.mkdirSync(obsidianDir, { recursive: true });
@@ -179,7 +169,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
       assert.match(calls[1][3], /unsetup\(\)/);
       assert.equal(fs.readFileSync(corePluginsPath, 'utf8'), initialCorePlugins);
     } finally {
-      fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+      cleanupDir(tmpVaultDir);
     }
   });
 
@@ -270,7 +260,6 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
         if (cmd === 'cmd' || cmd === 'open' || cmd === 'xdg-open') return { status: 0, out: '' };
         return { status: 1, out: 'CLI disabled' };
       },
-      readJson: () => ({}),
     };
 
     await assert.rejects(
@@ -299,7 +288,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
   });
 
   it('seeds missing plugins and app.json to a vault AFTER first download', async () => {
-    const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-deploy-test-'));
+    const tmpVaultDir = tmpDir('setup-vault-');
     try {
       const testVault = { ...vault, folder: 'Notes', path: tmpVaultDir };
       const order = [];
@@ -355,12 +344,12 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
       assert.equal(fs.existsSync(path.join(tmpVaultDir, '.obsidian', 'plugins', 'fix-require-modules', 'manifest.json')), true);
       assert.equal(fs.existsSync(path.join(tmpVaultDir, 'scripts', 'codescript-toolkit', 'update-plugins-startup.js')), true);
     } finally {
-      fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+      cleanupDir(tmpVaultDir);
     }
   });
 
   it('syncVault resolves the E2EE password from OBSIDIAN_E2EE_<FOLDER> only when linking', async () => {
-    const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-e2ee-test-'));
+    const tmpVaultDir = tmpDir('setup-vault-');
     try {
       const testVault = { ...vault, folder: 'my-vault', remoteVault: 'Notes', path: tmpVaultDir };
       const calls = [];
@@ -374,7 +363,7 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
       };
       const secrets = createSecrets({
         env: { OBSIDIAN_E2EE_MY_VAULT: 'op://<vault>/<item>/password' },
-        runBatch: fakeRunBatch({ 'op://<vault>/<item>/password': 'e2ee-pass' }),
+        runBatch: fakeRunBatch({ byRef: { 'op://<vault>/<item>/password': 'e2ee-pass' } }),
       });
 
       await assert.doesNotReject(() =>
@@ -387,12 +376,12 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
       assert.ok(setupCall, 'ob sync-setup must be called');
       assert.ok(setupCall.includes('e2ee-pass'), 'resolved E2EE password must be passed to sync-setup');
     } finally {
-      fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+      cleanupDir(tmpVaultDir);
     }
   });
 
   it('syncVault fails (without linking) when a configured E2EE reference cannot be resolved', async () => {
-    const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-e2ee-fail-test-'));
+    const tmpVaultDir = tmpDir('setup-vault-');
     try {
       const testVault = { ...vault, folder: 'my-vault', remoteVault: 'Notes', path: tmpVaultDir };
       const calls = [];
@@ -415,7 +404,34 @@ describe('setup-machine.cjs desktop-Sync guard & auto-disconnect', () => {
       });
       assert.equal(calls.some((c) => c[0] === 'ob' && c[1] === 'sync-setup'), false);
     } finally {
-      fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+      cleanupDir(tmpVaultDir);
+    }
+  });
+
+  it('syncVault links with a getSecret-only secrets fake (adaptSecrets synthesizes the rest)', async () => {
+    const tmpVaultDir = tmpDir('setup-e2ee-getsecret-');
+    try {
+      const testVault = { ...vault, folder: 'my-vault', remoteVault: 'Notes', path: tmpVaultDir };
+      const calls = [];
+      const mockCommon = {
+        run: (cmd, args) => {
+          calls.push([cmd, ...args]);
+          if (isObsCli(cmd)) return { status: 0, out: '=> false' };
+          return { status: 0, out: 'ok' };
+        },
+        obLinked: () => false,
+      };
+      await syncVault(mockCommon, cfg, testVault, '"Notes"', [path.resolve(tmpVaultDir)], {
+        ...fastOpts,
+        secrets: {
+          getSecret: (name) => (name === 'OBSIDIAN_E2EE_MY_VAULT' ? 'getsecret-pass' : null),
+        },
+      });
+      const setupCall = calls.find((c) => c[0] === 'ob' && c[1] === 'sync-setup');
+      assert.ok(setupCall, 'ob sync-setup must be called');
+      assert.ok(setupCall.includes('getsecret-pass'), 'getSecret-only fake must resolve through adaptSecrets');
+    } finally {
+      cleanupDir(tmpVaultDir);
     }
   });
 });
@@ -474,21 +490,19 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
     assert.equal(calls.some((c) => c[0].includes('Obsidian') && c.includes('vault=Notes')), true);
   });
 
-  it('isAbsoluteHookCommand rejects bare mise or $CLAUDE_PROJECT_DIR and accepts absolute paths', () => {
-    assert.equal(isAbsoluteHookCommand('mise -C "$CLAUDE_PROJECT_DIR" exec -- node lint.cjs --hook'), false);
-    assert.equal(isAbsoluteHookCommand('"C:/Program Files/WinGet/Packages/mise/mise.exe" -C "C:/Users/user/obsidian-vault-tools" exec -- node "C:/Users/user/obsidian-vault-tools/scripts/obsidian-linter/obsidian-lint.cjs" --hook'), true);
-  });
-
   it('parseHarnessFlag parses --harness values in all forms', () => {
     assert.deepEqual(parseHarnessFlag(['--harness', 'claude,agy']), ['claude', 'agy']);
     assert.deepEqual(parseHarnessFlag(['--harness=opencode']), ['opencode']);
     assert.deepEqual(parseHarnessFlag(['--harness', 'claude', '--harness=agy,opencode']), ['claude', 'agy', 'opencode']);
     assert.equal(parseHarnessFlag([]), null);
     assert.equal(parseHarnessFlag(['--check']), null);
+    // harnesses.parseHarnessList semantics: an all-unknown list selects
+    // nothing ([]), it does not fall back to "all harnesses" (null).
+    assert.deepEqual(parseHarnessFlag(['--harness', 'bogus']), []);
   });
 
   it('verifyAgentHooks writes hooks for a fake HOME and is idempotent', () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-hooks-home-'));
+    const home = tmpDir('setup-home-');
     try {
       const opts = {
         homedir: home,
@@ -507,11 +521,11 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
       assert.match(settings.hooks.PostToolUse[0].hooks[0].command, /agent-hook\.cjs/);
       const second = verifyAgentHooks(opts);
       assert.equal(second.find((r) => r.harness === 'claude').status, 'ok', JSON.stringify(second));
-    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    } finally { cleanupDir(home); }
   });
 
   it('verifyAgentHooks --check reports drift without writing, then verifies installed hooks on a scratch note', () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-hooks-check-'));
+    const home = tmpDir('setup-home-');
     try {
       const base = {
         homedir: home,
@@ -530,17 +544,17 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
       // against scratch notes in a temporary vault and reports ok.
       const checked = verifyAgentHooks({ ...base, check: true });
       assert.equal(checked.find((r) => r.harness === 'claude').status, 'ok', JSON.stringify(checked));
-    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    } finally { cleanupDir(home); }
   });
 
   it('setup-machine CLI --check --harness reports Claude drift, then ok once installed (fake HOME)', () => {
     const { spawnSync } = require('node:child_process');
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-hooks-cli-'));
+    const home = tmpDir('setup-home-');
     try {
       const base = {
         homedir: home,
         harnesses: ['claude'],
-        nodePath: resolveNodePath({}),
+        nodePath: resolveNode({}),
         scriptPath: path.join(__dirname, 'hooks', 'agent-hook.cjs'),
         pluginSourceDir: path.join(__dirname, 'obsidian-linter', 'fixtures', 'fake-linter'),
       };
@@ -563,18 +577,29 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
       const installed = runCli();
       assert.match(installed.stdout, /Claude Code hooks \(claude\)/);
       assert.match(installed.stdout, /\[ok {5}\] Claude Code hooks/);
-    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    } finally { cleanupDir(home); }
   });
 
-  it('testHookCommandOnScratchNote executes hook on a scratch note and confirms linting occurred', () => {
-    const obsLintPath = path.join(__dirname, 'obsidian-linter', 'obsidian-lint.cjs').replace(/\\/g, '/');
-    const nodeExe = process.execPath.replace(/\\/g, '/');
-    const hookEntry = {
-      command: `"${nodeExe}" "${obsLintPath}" --hook`,
+  // The direct scratch-note unit test for setup's old copy is gone with
+  // that copy (SETUP-6): scratch verification coverage lives in the
+  // verifyAgentHooks --check test above, which runs the installed Claude
+  // hooks on a scratch note through writers.verifyInstalledHookOnScratch.
+
+  it('waitForVaultReady parses the last => marker in eval output', async () => {
+    const vault = { folder: 'Notes', remoteVault: 'Notes', path: path.resolve('C:\\Users\\user\\Obsidian\\Notes') };
+    const mockCommon = {
+      run: (cmd, args) => {
+        const codeArg = args.find((a) => String(a).startsWith('code=')) || '';
+        if (codeArg.includes('metadataCache.initialized')) {
+          // An earlier '=> ' must not shadow the real JSON result.
+          return { status: 0, out: 'noise => not-json => {"init":true,"syncInit":true}' };
+        }
+        return { status: 1, out: 'unexpected command' };
+      },
     };
-    const fakePluginDir = path.join(__dirname, 'obsidian-linter', 'fixtures', 'fake-linter');
-    const res = testHookCommandOnScratchNote(hookEntry, { pluginSourceDir: fakePluginDir });
-    assert.equal(res.ok, true, res.reason);
+    await assert.doesNotReject(
+      () => waitForVaultReady(mockCommon, vault, { timeoutMs: 50, pollMs: 1, sleep: async () => {} }),
+    );
   });
 });
 
@@ -675,9 +700,12 @@ describe('setup-machine.cjs batched E2EE resolution (one op process per batch)',
     const secrets = createSecrets({
       env: { ...refs },
       runBatch: fakeRunBatch({
-        [refs.OBSIDIAN_E2EE_NOTES]: 'pass-notes',
-        [refs.OBSIDIAN_E2EE_WORK]: 'pass-work',
-      }, calls),
+        byRef: {
+          [refs.OBSIDIAN_E2EE_NOTES]: 'pass-notes',
+          [refs.OBSIDIAN_E2EE_WORK]: 'pass-work',
+        },
+        calls,
+      }),
     });
     const out = resolveE2eeBatch({}, [vaultA, vaultB], { secrets });
     assert.deepEqual(out, { OBSIDIAN_E2EE_NOTES: 'pass-notes', OBSIDIAN_E2EE_WORK: 'pass-work' });
@@ -687,8 +715,8 @@ describe('setup-machine.cjs batched E2EE resolution (one op process per batch)',
   });
 
   it('headlessSync resolves all linking passwords in one batch before the linking loop', async () => {
-    const tmpA = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-batch-a-'));
-    const tmpB = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-batch-b-'));
+    const tmpA = tmpDir('setup-batch-a-');
+    const tmpB = tmpDir('setup-batch-b-');
     try {
       const sync = {
         mode: 'bidirectional',
@@ -712,8 +740,7 @@ describe('setup-machine.cjs batched E2EE resolution (one op process per batch)',
           events.push(`ob:${args[0]}:${args.includes('pass-notes') || args.includes('pass-work') ? 'with-e2ee' : 'plain'}`);
           return { status: 0, out: 'ok' };
         },
-        readJson: () => ({}),
-      };
+        };
       const batchCalls = [];
       const secrets = createSecrets({
         env: { ...refs },
@@ -721,8 +748,10 @@ describe('setup-machine.cjs batched E2EE resolution (one op process per batch)',
           batchCalls.push([...names]);
           events.push('batch');
           return fakeRunBatch({
-            [refs.OBSIDIAN_E2EE_NOTES]: 'pass-notes',
-            [refs.OBSIDIAN_E2EE_WORK]: 'pass-work',
+            byRef: {
+              [refs.OBSIDIAN_E2EE_NOTES]: 'pass-notes',
+              [refs.OBSIDIAN_E2EE_WORK]: 'pass-work',
+            },
           })(tmpFile, names);
         },
       });
@@ -743,8 +772,8 @@ describe('setup-machine.cjs batched E2EE resolution (one op process per batch)',
       assert.ok(batchIdx !== -1 && firstLinkIdx !== -1 && batchIdx < firstLinkIdx, `batch must precede linking: ${events.join(',')}`);
       assert.equal(events.filter((e) => e === 'ob:sync-setup:with-e2ee').length, 2, 'both vaults link with their batch-resolved password');
     } finally {
-      fs.rmSync(tmpA, { recursive: true, force: true });
-      fs.rmSync(tmpB, { recursive: true, force: true });
+      cleanupDir(tmpA);
+      cleanupDir(tmpB);
     }
   });
 });
@@ -822,5 +851,29 @@ describe('setup-machine.cjs local config seeding and git hooks path', () => {
     assert.match(text, /mise run setup:check/);
     assert.match(text, /OP_SERVICE_ACCOUNT_TOKEN/);
     assert.match(text, /one `op.*\\process|single `op` process|one batch/i);
+  });
+
+  it('reporter counters are resettable between runs', () => {
+    const setupMachine = require('./setup-machine.cjs');
+    setupMachine.reporter.reset();
+    const drifted = captureSteps(() => ensureGitHooksPath({ check: true, runGit: () => ({ status: 1, out: '' }) }));
+    assert.equal(drifted.result.status, 'drift');
+    assert.equal(setupMachine.reporter.counts().drift, 1);
+    setupMachine.reporter.reset();
+    assert.deepEqual(setupMachine.reporter.counts(), { ok: 0, changed: 0, drift: 0, skip: 0, fail: 0 });
+  });
+
+  it('every mise task named by setup-machine and rules-sync exists in mise.toml', () => {
+    const miseToml = fs.readFileSync(path.join(__dirname, '..', 'mise.toml'), 'utf8');
+    const tasks = new Set([...miseToml.matchAll(/^\[tasks\."?([A-Za-z0-9:-]+)"?\]/gm)].map((m) => m[1]));
+    assert.ok(tasks.size > 0);
+    for (const file of ['setup-machine.cjs', path.join('obsidian-plugins', 'rules-sync.cjs')]) {
+      const src = fs.readFileSync(path.join(__dirname, file), 'utf8');
+      const named = [...src.matchAll(/mise run ([a-z][a-z0-9:-]*)/g)].map((m) => m[1]);
+      assert.ok(named.length > 0, `${file} should name at least one mise task`);
+      for (const task of named) {
+        assert.ok(tasks.has(task), `${file} names unknown mise task: ${task}`);
+      }
+    }
   });
 });

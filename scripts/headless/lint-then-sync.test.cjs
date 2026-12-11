@@ -2,9 +2,11 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 
+const {
+  tmpDir, cleanupDir, writeNote, makeVault, collectLogs, recordingRun,
+} = require('../lib/test-helpers.cjs');
 const {
   parseArgs,
   collectVaultNotes,
@@ -18,44 +20,12 @@ const {
 
 const T0 = 1700000000000; // fixed instant for seeded mtimes/state
 
-function tmpDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
-
-function writeNote(vaultDir, rel, content = '# Note\n\nBody\n', mtimeMs) {
-  const abs = path.join(vaultDir, ...rel.split('/'));
-  fs.mkdirSync(path.dirname(abs), { recursive: true });
-  fs.writeFileSync(abs, content, 'utf8');
-  if (mtimeMs !== undefined) {
-    const d = new Date(mtimeMs);
-    fs.utimesSync(abs, d, d);
-  }
-  return abs;
-}
-
-function makeVault(root, folder = 'Notes') {
-  const vaultPath = path.join(root, folder);
-  fs.mkdirSync(vaultPath, { recursive: true });
-  return {
-    folder,
-    remoteVault: folder,
-    path: vaultPath,
-    sync: { mode: 'bidirectional', configs: ['app', 'community-plugin', 'community-plugin-data'] },
-  };
-}
-
 function collector() {
-  const logs = [];
-  return { logs, log: (m) => logs.push(String(m)), text: () => logs.join('\n') };
+  return collectLogs();
 }
 
 function fakeOb({ status = 0, out = 'sync ok' } = {}) {
-  const calls = [];
-  const run = (cmd, args) => {
-    calls.push([cmd, ...args]);
-    return { status, out };
-  };
-  return { calls, run };
+  return recordingRun(() => ({ status, out }));
 }
 
 describe('lint-then-sync argument and note selection', () => {
@@ -64,8 +34,8 @@ describe('lint-then-sync argument and note selection', () => {
     assert.deepEqual(parseArgs(['--vault', 'Notes', '--dry-run']), { vault: 'Notes', dryRun: true, help: false });
     assert.deepEqual(parseArgs(['--vault=Notes']), { vault: 'Notes', dryRun: false, help: false });
     assert.throws(() => parseArgs(['--continuous']), /unknown option.*--continuous/);
-    assert.throws(() => parseArgs(['--vault']), /requires a vault folder/);
-    assert.throws(() => parseArgs(['--vault=']), /requires a vault folder/);
+    assert.throws(() => parseArgs(['--vault']), /--vault requires a value/);
+    assert.throws(() => parseArgs(['--vault=']), /--vault requires a value/);
   });
 
   it('collects only non-hidden .md notes and selects changes since a timestamp', () => {
@@ -88,7 +58,7 @@ describe('lint-then-sync argument and note selection', () => {
       // First run (no timestamp) lints the whole vault.
       assert.equal(selectChangedNotes(vault.path, null).length, 2);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 });
@@ -136,7 +106,7 @@ describe('lint-then-sync run', () => {
       assert.equal(fs.existsSync(lockPathForVault(vault, stateDir)), false, 'lock released after the run');
       assert.match(logs.text(), /linting 2 changed note\(s\) \(whole vault, first run\)/);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 
@@ -171,7 +141,7 @@ describe('lint-then-sync run', () => {
       assert.deepEqual(linted, ['New.md']);
       assert.equal(loadState(path.join(stateDir, 'lint-then-sync-state.json')).vaults.Notes, startedAt);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 
@@ -206,7 +176,7 @@ describe('lint-then-sync run', () => {
       }
       assert.equal(fs.existsSync(lock.lockPath), false);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 
@@ -241,7 +211,7 @@ describe('lint-then-sync run', () => {
       assert.deepEqual(holderDuringLint, [String(process.pid)], 'stale lock replaced by our pid');
       assert.equal(fs.existsSync(lockPath), false, 'lock released afterwards');
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 
@@ -276,7 +246,7 @@ describe('lint-then-sync run', () => {
       assert.deepEqual(ob.calls, [['ob', 'sync', '--path', vault.path]], 'sync still runs');
       assert.equal(loadState(path.join(stateDir, 'lint-then-sync-state.json')).vaults.Notes, startedAt);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 
@@ -329,7 +299,7 @@ describe('lint-then-sync run', () => {
       assert.match(fs.readFileSync(goodPath, 'utf8'), /Body\n$/, 'good note was linted in place');
       assert.deepEqual(ob.calls, [['ob', 'sync', '--path', vault.path]]);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 
@@ -365,7 +335,7 @@ describe('lint-then-sync run', () => {
       assert.ok(!res.results[0].sync.out.includes('sync-secret-123'));
       assert.match(logs.text(), /sync failed \(exit 3\)/);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 
@@ -412,7 +382,7 @@ describe('lint-then-sync run', () => {
       assert.equal(code, 0);
       assert.deepEqual(ob.calls, []);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 
@@ -436,7 +406,7 @@ describe('lint-then-sync run', () => {
       assert.deepEqual(ob.calls, []);
       assert.match(logs.text(), /vault directory missing/);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 
@@ -476,7 +446,7 @@ describe('lint-then-sync run', () => {
         /vault "Nope" is not configured/,
       );
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupDir(root);
     }
   });
 });

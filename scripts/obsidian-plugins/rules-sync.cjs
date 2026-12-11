@@ -4,6 +4,8 @@
 //
 // `rules/obsidian-linter/data.json` in this repo is the single canonical rule set.
 // This script compares it against EVERY vault in config (no vault is special).
+// The per-vault compare/push itself lives in deploy.cjs (`deployLinterRules`),
+// the one owner shared with setup's plugin deployment.
 //
 // Behavior:
 //   --check   Report ok / missing / diverged without modifying any file (exit 1 on drift).
@@ -13,54 +15,38 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
 const c = require('../obsidian-sync/common.cjs');
 const configLib = require('../lib/config.cjs');
+const cliLib = require('../lib/cli.cjs');
+const processLib = require('../lib/process.cjs');
+const { deployLinterRules, LINTER_DATA_REL } = require('./deploy.cjs');
 
-const CANONICAL_REL = path.join('.obsidian', 'plugins', 'obsidian-linter', 'data.json');
+const CANONICAL_REL = LINTER_DATA_REL;
 const CANONICAL_RULES_DATA = configLib.CANONICAL_RULES_DATA;
-const CANONICAL_DATA_PATH = CANONICAL_RULES_DATA;
 
-function readBuf(p) {
-  try { return fs.readFileSync(p); } catch { return null; }
-}
-
+// The one canonical-path option is `canonicalPath` (an absolute file), or a
+// bare string passed instead of an options object.
 function resolveCanonicalPath(opts = {}) {
   if (typeof opts === 'string') return opts;
-  if (opts.canonicalPath) return opts.canonicalPath;
-  if (opts.canonicalDataPath) return opts.canonicalDataPath;
-  if (opts.canonicalFile) return opts.canonicalFile;
-  if (opts.rulesDataPath) return opts.rulesDataPath;
-  if (opts.rulesPath) return opts.rulesPath;
-  if (opts.rulesDir) return path.join(opts.rulesDir, 'data.json');
-  if (opts.canonicalDir) return path.join(opts.canonicalDir, 'obsidian-linter', 'data.json');
-  if (opts.sourceVaultDir) return path.join(opts.sourceVaultDir, CANONICAL_REL);
-  if (opts.sourceDir) return path.join(opts.sourceDir, CANONICAL_REL);
-  return CANONICAL_RULES_DATA;
+  return opts.canonicalPath || CANONICAL_RULES_DATA;
+}
+
+function readCanonical(canonicalPath) {
+  try {
+    return fs.readFileSync(canonicalPath);
+  } catch {
+    throw new Error(`Canonical Linter data.json missing: ${canonicalPath}`);
+  }
 }
 
 function checkLinterRulesSync(cfg = c.loadConfig(), opts = {}) {
   const canonicalPath = resolveCanonicalPath(opts);
-  const canonicalBuf = readBuf(canonicalPath);
-  if (!canonicalBuf) {
-    throw new Error(`Canonical Linter data.json missing: ${canonicalPath}`);
-  }
+  const canonicalBuf = readCanonical(canonicalPath);
 
   const results = [];
   for (const v of cfg.vaults || []) {
-    const targetPath = path.join(v.path, CANONICAL_REL);
-    if (!fs.existsSync(v.path)) {
-      results.push({ folder: v.folder, path: v.path, targetPath, status: 'vault-missing' });
-      continue;
-    }
-    const existing = readBuf(targetPath);
-    if (!existing) {
-      results.push({ folder: v.folder, path: v.path, targetPath, status: 'missing' });
-    } else if (existing.equals(canonicalBuf)) {
-      results.push({ folder: v.folder, path: v.path, targetPath, status: 'ok' });
-    } else {
-      results.push({ folder: v.folder, path: v.path, targetPath, status: 'diverged' });
-    }
+    const { status, targetPath } = deployLinterRules(v.path, { check: true, canonicalPath });
+    results.push({ folder: v.folder, path: v.path, targetPath, status });
   }
   return { canonicalPath, canonicalBuf, results };
 }
@@ -76,9 +62,10 @@ async function syncLinterRules(cfg = c.loadConfig(), opts = {}) {
 
   const pushed = [];
   if (!check) {
+    // Push missing copies first, then diverged ones (the historical
+    // `pushed` order); the writes themselves go through deployLinterRules.
     for (const r of [...missing, ...diverged]) {
-      fs.mkdirSync(path.dirname(r.targetPath), { recursive: true });
-      fs.writeFileSync(r.targetPath, canonicalBuf);
+      deployLinterRules(r.path, { check: false, canonicalPath });
       pushed.push(r.folder);
     }
   }
@@ -86,9 +73,9 @@ async function syncLinterRules(cfg = c.loadConfig(), opts = {}) {
   let relintExit = null;
   if (!check && relint && pushed.length > 0) {
     const obsLint = path.join(__dirname, '..', 'obsidian-linter', 'obsidian-lint.cjs');
-    const runner = opts.runRelint || (() => spawnSync(process.execPath, [obsLint, '--all'], { stdio: 'inherit', windowsHide: true }));
-    const res = runner();
-    relintExit = res.error ? 2 : (res.status ?? 0);
+    const runner = opts.runRelint || (() => processLib.runSync(process.execPath, [obsLint, '--all'], { stdio: 'inherit', windowsHide: true }));
+    const normalized = processLib.normalizeRunResult(runner());
+    relintExit = normalized.error ? 2 : normalized.status;
   }
 
   return {
@@ -96,6 +83,7 @@ async function syncLinterRules(cfg = c.loadConfig(), opts = {}) {
       ? (check ? 'drift' : 'changed')
       : 'ok',
     canonicalPath,
+    canonicalBuf,
     results,
     diverged: diverged.map((d) => d.folder),
     missing: missing.map((m) => m.folder),
@@ -105,42 +93,61 @@ async function syncLinterRules(cfg = c.loadConfig(), opts = {}) {
   };
 }
 
-async function main() {
-  const check = process.argv.includes('--check');
-  const relint = process.argv.includes('--relint');
+function usage() {
+  return [
+    'Usage: node scripts/obsidian-plugins/rules-sync.cjs [--check] [--relint]',
+    '',
+    'Push the canonical Linter data.json to every configured vault, or',
+    'with --check only report ok / missing / diverged (exit 1 on drift).',
+    '--relint runs `mise run lint:all` after pushing any change.',
+  ].join('\n');
+}
+
+async function main(argv) {
+  const parsed = cliLib.parseArgs(argv, { booleans: ['--check', '--relint'] });
+  if (parsed.flags.help) {
+    console.log(usage());
+    return 0;
+  }
+  const check = parsed.flags.check;
+  const relint = parsed.flags.relint;
   const cfg = c.loadConfig();
   if (!cfg.vaults || cfg.vaults.length === 0) {
     console.error(configLib.NO_VAULTS_MESSAGE);
-    process.exitCode = 2;
-    return;
+    return 2;
   }
   const res = await syncLinterRules(cfg, { check, relint });
 
   for (const r of res.results) {
-    if (r.status === 'ok') console.log(`[ok     ] Linter rules ${r.folder} — matches canonical rules`);
-    else if (r.status === 'missing') console.log(`[${check ? 'DRIFT  ' : 'changed'}] Linter rules ${r.folder} — ${check ? 'data.json missing' : 'deployed canonical data.json'}`);
-    else if (r.status === 'diverged') console.log(`[${check ? 'DRIFT  ' : 'changed'}] Linter rules ${r.folder} — DIVERGED from canonical${check ? '' : ' (pushed canonical)'}`);
-    else console.log(`[DRIFT  ] Linter rules ${r.folder} — vault directory missing (${r.path})`);
+    if (r.status === 'ok') {
+      console.log(cliLib.formatStep(`Linter rules ${r.folder}`, 'ok', 'matches canonical rules'));
+    } else if (r.status === 'missing') {
+      console.log(cliLib.formatStep(`Linter rules ${r.folder}`, check ? 'drift' : 'changed', check ? 'data.json missing' : 'deployed canonical data.json'));
+    } else if (r.status === 'diverged') {
+      console.log(cliLib.formatStep(`Linter rules ${r.folder}`, check ? 'drift' : 'changed', `DIVERGED from canonical${check ? '' : ' (pushed canonical)'}`));
+    } else {
+      // Preserved quirk: a missing vault prints DRIFT even in push mode,
+      // but the exit code below is unaffected by it outside --check.
+      console.log(cliLib.formatStep(`Linter rules ${r.folder}`, 'drift', `vault directory missing (${r.path})`));
+    }
   }
 
   if (!check && res.pushed.length > 0 && !relint) {
     console.log('Tip: run `mise run lint:all` to relint all vaults with the updated rules.');
   }
-  if (res.relintExit && res.relintExit !== 0) process.exitCode = res.relintExit;
-  else if (check && res.status === 'drift') process.exitCode = 1;
+  if (res.relintExit && res.relintExit !== 0) return res.relintExit;
+  if (check && res.status === 'drift') return 1;
+  return 0;
 }
 
 if (require.main === module) {
-  main().catch((err) => {
-    console.error(err && err.message ? err.message : String(err));
-    process.exit(2);
-  });
+  (async () => {
+    process.exitCode = await cliLib.runMain(main, { usage: () => usage(), errorExit: 2 });
+  })();
 }
 
 module.exports = {
   CANONICAL_REL,
-  CANONICAL_RULES_DATA,
-  CANONICAL_DATA_PATH,
   resolveCanonicalPath,
   checkLinterRulesSync,
   syncLinterRules,

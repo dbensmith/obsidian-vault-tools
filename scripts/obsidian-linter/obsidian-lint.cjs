@@ -18,157 +18,80 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const os = require('node:os');
 const obsidianApp = require('../obsidian-app.cjs');
 
 const configLib = require('../lib/config.cjs');
-const REPO_ROOT = configLib.REPO_ROOT;
+const cliLib = require('../lib/cli.cjs');
+const processLib = require('../lib/process.cjs');
+const { parseEvalOutput } = require('../lib/obsidian-eval.cjs');
+const {
+  isMarkdownPath,
+  isHiddenRel,
+  toVaultRel,
+  collectTargetFiles,
+  collectChangedMdInVault,
+  extractHookFilePaths,
+  formatLintResult,
+} = require('./lint-shared.cjs');
+
 const LINT_FALLBACK = path.join(__dirname, 'lint.cjs');
 const EVAL_BATCH_SIZE = 40;
 
+const USAGE = 'Usage: node obsidian-lint.cjs [--vault <dir|name>] [--all] [--check] [--diff] [--quiet]\n'
+  + '                          [--backend auto|cli|headless] [--no-launch] [paths...]\n'
+  + '       node obsidian-lint.cjs --hook [--sweep] [--vault <dir>]';
+
 const {
-  sleepSync,
-  getObsidianJsonPath,
   readObsidianJson,
   findObsidianCli,
-  findObsidianExe,
   runObsidianCli,
   ensureObsidianRunning,
 } = obsidianApp;
 
-function loadSyncConfig(opts = {}) {
+// Never-throw config (LINT-10): a broken synced config must not stop the
+// linter from running against an adhoc --vault / OBSIDIAN_VAULT. The stub
+// is built through the same defaults loadConfig uses, with {hostname}
+// substituted (the old stub kept the literal placeholder).
+// TODO(lib): loadConfigSafe was not built in wave 1; keep this local until it is.
+function loadConfigSafe(opts = {}) {
   try {
     return configLib.loadConfig(opts);
   } catch {
     return {
-      repoRoot: REPO_ROOT,
+      repoRoot: configLib.REPO_ROOT,
       rootPath: configLib.resolveRootPath('~/Obsidian'),
       role: 'auto',
-      deviceName: '{hostname} (headless)',
+      deviceName: `${os.hostname()} (headless)`,
       defaults: {},
       vaults: [],
     };
   }
 }
 
-function detectRole(cfg = loadSyncConfig()) {
-  if (process.env.OBSIDIAN_MACHINE_ROLE === 'desktop' || process.env.OBSIDIAN_MACHINE_ROLE === 'headless') {
-    return process.env.OBSIDIAN_MACHINE_ROLE;
-  }
-  try {
-    const common = require('../obsidian-sync/common.cjs');
-    if (typeof common.resolveMachineRole === 'function') return common.resolveMachineRole(cfg);
-  } catch { /* standalone */ }
-  if (cfg && (cfg.role === 'desktop' || cfg.role === 'headless')) return cfg.role;
-  if (process.platform === 'win32' || process.platform === 'darwin') return 'desktop';
-  return (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) ? 'desktop' : 'headless';
-}
-
-function normalizeForCompare(p) {
-  const resolved = path.resolve(p);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
-
 function findRegisteredVault(vaultDir, obsJson = readObsidianJson()) {
   if (!obsJson || !obsJson.vaults || typeof obsJson.vaults !== 'object') return null;
-  const targetNorm = normalizeForCompare(vaultDir);
+  const targetKey = configLib.pathKey(vaultDir);
   for (const [id, entry] of Object.entries(obsJson.vaults)) {
     if (!entry || !entry.path) continue;
-    if (normalizeForCompare(entry.path) === targetNorm) {
+    if (configLib.pathKey(entry.path) === targetKey) {
       return { id, path: path.resolve(entry.path), name: path.basename(entry.path), open: Boolean(entry.open) };
     }
   }
   return null;
 }
 
-function parseArgs(argv) {
-  const flags = new Set();
-  const targets = [];
-  let vaultArg = null;
-  let backend = process.env.OBSIDIAN_LINT_BACKEND || 'auto';
-
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--vault' && argv[i + 1]) {
-      vaultArg = argv[++i];
-    } else if (a.startsWith('--vault=')) {
-      vaultArg = a.slice('--vault='.length);
-    } else if (a === '--backend' && argv[i + 1]) {
-      backend = argv[++i];
-    } else if (a.startsWith('--backend=')) {
-      backend = a.slice('--backend='.length);
-    } else if (a.startsWith('--')) {
-      flags.add(a);
-    } else {
-      targets.push(a);
-    }
-  }
-  return { flags, targets, vaultArg, backend };
-}
-
-function vaultPathOf(v, cfg = {}) {
-  if (!v) return null;
-  if (v.path) return path.resolve(v.path);
-  if (cfg.rootPath && v.folder) return path.resolve(cfg.rootPath, v.folder);
-  return null;
-}
-
-function vaultForPath(candidate, cfg) {
-  return configLib.findVaultForPath(candidate, (cfg.vaults || []).map((v) => vaultPathOf(v, cfg)));
-}
-
-// Resolution order: --vault (path or configured folder/remote name), then
-// OBSIDIAN_VAULT, then the configured vault containing opts.targetPath,
-// then the one containing opts.cwd. Returns null when none matches.
-function resolveVaultDir(vaultArg, cfg = loadSyncConfig(), opts = {}) {
-  if (vaultArg) {
-    const byName = configLib.findVaultByName(cfg, vaultArg);
-    if (byName) return vaultPathOf(byName, cfg);
-    return path.resolve(configLib.expandHome(vaultArg));
-  }
-  const env = opts.env || process.env;
-  if (env.OBSIDIAN_VAULT) return path.resolve(env.OBSIDIAN_VAULT);
-  return vaultForPath(opts.targetPath, cfg) || vaultForPath(opts.cwd || process.cwd(), cfg);
-}
-
-function isHiddenRel(rel) {
-  return rel.split('/').some((seg) => seg.startsWith('.') || seg === 'node_modules');
-}
-
-function walkVaultMd(dir, out = []) {
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.name.startsWith('.') || ent.name === 'node_modules') continue;
-    const abs = path.join(dir, ent.name);
-    if (ent.isDirectory()) walkVaultMd(abs, out);
-    else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) out.push(abs);
-  }
-  return out;
-}
-
+// Vault-relative .md paths for the CLI backend. Targets resolve cwd-first
+// (vault-relative fallback), matching lint.cjs and the mise task docs;
+// hidden paths and non-.md files are dropped, duplicates collapse.
 function collectTargetRelPaths(vaultDir, targets) {
-  const absList = [];
-  if (!targets || targets.length === 0) {
-    walkVaultMd(vaultDir, absList);
-  } else {
-    for (const t of targets) {
-      const abs = path.isAbsolute(t) ? path.resolve(t) : path.resolve(vaultDir, t);
-      if (!fs.existsSync(abs)) {
-        const fromCwd = path.resolve(t);
-        if (!fs.existsSync(fromCwd)) continue;
-        if (fs.statSync(fromCwd).isDirectory()) walkVaultMd(fromCwd, absList);
-        else absList.push(fromCwd);
-        continue;
-      }
-      if (fs.statSync(abs).isDirectory()) walkVaultMd(abs, absList);
-      else absList.push(abs);
-    }
-  }
+  const absList = collectTargetFiles(vaultDir, targets, { cwd: process.cwd() });
   const rels = [];
   const seen = new Set();
   for (const abs of absList) {
-    const rel = path.relative(vaultDir, abs).split(path.sep).join('/');
+    const rel = toVaultRel(vaultDir, abs);
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || isHiddenRel(rel)) continue;
-    if (!rel.toLowerCase().endsWith('.md')) continue;
+    if (!isMarkdownPath(rel)) continue;
     if (!seen.has(rel)) {
       seen.add(rel);
       rels.push(rel);
@@ -177,19 +100,13 @@ function collectTargetRelPaths(vaultDir, targets) {
   return rels;
 }
 
-function parseEvalOutput(stdout) {
-  const idx = String(stdout || '').lastIndexOf('=> ');
-  if (idx === -1) return null;
-  return String(stdout).slice(idx + 3).trim();
-}
-
 function openVaultUri(vaultDir, opts = {}) {
   return obsidianApp.openVaultMinimized(vaultDir, opts);
 }
 
 function ensureVaultLinterReady(cliPath, vaultName, vaultDir, opts = {}) {
   const runner = opts.runCli || runObsidianCli;
-  const wait = opts.sleep || sleepSync;
+  const wait = opts.sleep || processLib.sleep;
   const readyCode = 'JSON.stringify({meta:!!app.metadataCache.initialized,linter:!!app.plugins?.plugins?.["obsidian-linter"],ver:app.plugins?.plugins?.["obsidian-linter"]?.manifest?.version||""})';
 
   const probe = () => {
@@ -203,24 +120,27 @@ function ensureVaultLinterReady(cliPath, vaultName, vaultDir, opts = {}) {
       return { ok: false, err: r.out };
     }
   };
+  const isReady = (p) => Boolean(p.ok && p.state.meta && p.state.linter);
 
   let p = probe();
-  if (p.ok && p.state.meta && p.state.linter) return { ok: true, version: p.state.ver };
+  if (isReady(p)) return { ok: true, version: p.state.ver };
 
   if (!opts.noLaunch) {
     openVaultUri(vaultDir, { ...opts, cliPath, vaultName });
   }
 
-  const timeoutMs = opts.readyTimeoutMs ?? 30000;
-  const pollMs = opts.pollMs ?? 500;
-  const start = Date.now();
   let lastErr = p.err || 'vault or obsidian-linter plugin not ready';
-  while (Date.now() - start < timeoutMs) {
-    wait(pollMs);
+  const found = processLib.pollUntil(() => {
     p = probe();
-    if (p.ok && p.state.meta && p.state.linter) return { ok: true, version: p.state.ver };
+    if (isReady(p)) return p;
     lastErr = p.ok ? JSON.stringify(p.state) : (p.err || lastErr);
-  }
+    return null;
+  }, {
+    timeoutMs: opts.readyTimeoutMs ?? 30000,
+    intervalMs: opts.pollMs ?? 500,
+    sleep: wait,
+  });
+  if (found) return { ok: true, version: found.state.ver };
   return { ok: false, reason: `vault "${vaultName}" or obsidian-linter plugin not ready (${lastErr})` };
 }
 
@@ -287,64 +207,59 @@ function lintVaultViaCli(vaultDir, relPaths, opts = {}) {
 }
 
 function runHeadlessFallback(argv, stdinText = null) {
-  const r = spawnSync(process.execPath, [LINT_FALLBACK, ...argv], {
-    encoding: 'utf8',
+  const r = processLib.runSync(process.execPath, [LINT_FALLBACK, ...argv], {
     input: stdinText === null ? undefined : stdinText,
     stdio: stdinText === null ? 'inherit' : ['pipe', 'inherit', 'inherit'],
-    windowsHide: true,
   });
-  return r.error ? 2 : (r.status ?? 2);
+  return r.error || r.status < 0 ? 2 : r.status;
 }
 
-async function readStdin() {
-  if (process.stdin.isTTY) return '';
-  const chunks = [];
-  for await (const c of process.stdin) chunks.push(c);
-  return Buffer.concat(chunks).toString('utf8');
-}
-
-function printCliResult(res, { check, diff, quiet, hook, vaultLabel }) {
-  const { lineDiff } = require('./lint.cjs');
-  const verb = check ? 'would change' : 'changed';
-  const prefix = vaultLabel ? `[${vaultLabel}] ` : '';
-  if (diff) {
-    for (const rel of res.changed) {
-      const d = res.diffs && res.diffs[rel];
-      if (d && d.before !== undefined && d.after !== undefined) {
-        console.log(`--- ${prefix}${rel}\n${lineDiff(d.before.replace(/\r\n/g, '\n'), d.after)}`);
-      }
-    }
-  }
-  if (!quiet || res.changed.length) {
-    for (const c of res.changed) console.log(`${verb}: ${prefix}${c}`);
-    if (!quiet) {
-      console.log(`Obsidian Linter ${res.version || 'CLI'} (CLI): ${prefix}${res.considered} file(s) checked, ${res.changed.length} ${verb}, ${res.errors.length} error(s).`);
-    }
-  }
-  if (res.errors.length) {
-    console.error(`${hook ? 'Obsidian Linter could not lint this note; fix it:\n' : ''}${res.errors.map((e) => `obsidian-linter: ${e}`).join('\n')}`);
-  }
+// Fallback subprocess args contain only flags lint.cjs accepts.
+function fallbackArgsFor(vaultDir, { check, diff, quiet, targets }) {
+  const args = ['--vault', vaultDir];
+  if (check) args.push('--check');
+  if (diff) args.push('--diff');
+  if (quiet) args.push('--quiet');
+  for (const t of targets) args.push(t);
+  return args;
 }
 
 async function main(rawArgv = process.argv.slice(2)) {
-  const { flags, targets: initialTargets, vaultArg, backend } = parseArgs(rawArgv);
+  let parsed;
+  try {
+    parsed = cliLib.parseArgs(rawArgv, {
+      booleans: ['check', 'diff', 'quiet', 'all', 'hook', 'sweep', 'no-launch', 'format-ts-json'],
+      values: ['vault', 'backend'],
+    });
+  } catch (err) {
+    console.error(`${cliLib.errorText(err)}\n${USAGE}`);
+    return 2;
+  }
+  const { flags, values, rest: initialTargets } = parsed;
+  const vaultArg = values.vault;
+  const backend = values.backend || process.env.OBSIDIAN_LINT_BACKEND || 'auto';
 
-  if (flags.has('--format-ts-json')) {
-    const stdinText = await readStdin();
+  if (flags.help) {
+    console.log(USAGE);
+    return 0;
+  }
+
+  if (flags.formatTsJson) {
+    const stdinText = await cliLib.readStdin();
     const args = ['--format-ts-json'];
     if (vaultArg) args.push('--vault', vaultArg);
     return runHeadlessFallback(args, stdinText);
   }
 
-  const cfg = loadSyncConfig();
-  const role = detectRole(cfg);
-  const check = flags.has('--check');
-  const diff = flags.has('--diff');
-  const hook = flags.has('--hook');
-  const sweep = flags.has('--sweep');
-  const quiet = flags.has('--quiet') || hook;
-  const noLaunch = flags.has('--no-launch');
-  const allVaults = flags.has('--all');
+  const cfg = loadConfigSafe();
+  const role = configLib.resolveMachineRole(cfg, { env: process.env });
+  const check = flags.check;
+  const diff = flags.diff;
+  const hook = flags.hook;
+  const sweep = flags.sweep;
+  const quiet = flags.quiet || hook;
+  const noLaunch = flags.noLaunch;
+  const allVaults = flags.all;
 
   if (allVaults) {
     if (!cfg.vaults || cfg.vaults.length === 0) {
@@ -354,35 +269,34 @@ async function main(rawArgv = process.argv.slice(2)) {
     let worstCode = 0;
     for (const v of cfg.vaults) {
       if (!fs.existsSync(v.path)) continue;
-      const subArgs = rawArgv.filter((a) => a !== '--all' && a !== '--vault' && !a.startsWith('--vault='));
       const code = await runSingleVault(v.path, v.folder, {
-        flags, targets: [], backend, role, check, diff, hook: false, quiet, noLaunch, rawFallbackArgs: [...subArgs, '--vault', v.path],
+        targets: [], backend, role, check, diff, hook: false, quiet, noLaunch,
+        rawFallbackArgs: fallbackArgsFor(v.path, { check, diff, quiet, targets: [] }),
       });
       if (code > worstCode) worstCode = code;
     }
     return worstCode;
   }
 
-  let vaultDir = resolveVaultDir(vaultArg, cfg, { targetPath: initialTargets[0] });
+  let vaultDir = configLib.resolveVaultDir(vaultArg, cfg, { targetPath: initialTargets[0], cwd: process.cwd() });
   let targets = initialTargets;
-  let stdinText = null;
 
   if (hook) {
-    stdinText = await readStdin();
+    const stdinText = await cliLib.readStdin();
     let payload = null;
     try { if (stdinText.trim()) payload = JSON.parse(stdinText); } catch { payload = null; }
-    const { extractHookFilePath, findVaultForPath, collectChangedMdInVault, loadConfiguredVaults } = require('./lint.cjs');
-    const filePath = extractHookFilePath(payload);
-    if (filePath && !sweep) {
-      if (!String(filePath).toLowerCase().endsWith('.md')) return 0;
-      const abs = path.resolve(filePath);
-      const matched = vaultArg || process.env.OBSIDIAN_VAULT ? vaultDir : findVaultForPath(abs, loadConfiguredVaults());
+    const filePaths = extractHookFilePaths(payload).filter(isMarkdownPath);
+    if (filePaths.length && !sweep) {
+      const absList = filePaths.map((fp) => path.resolve(fp));
+      // Resolve the vault of the hook file itself (not the cwd-resolved
+      // vault computed above, which was the LINT-1 preservation bug).
+      const matched = configLib.resolveVaultDir(vaultArg, cfg, { targetPath: absList[0], cwd: process.cwd() });
       if (!matched) return 0;
       vaultDir = matched;
-      targets = [abs];
+      targets = absList;
     } else {
       const cwdCandidate = (payload && payload.cwd) || process.cwd();
-      const matched = vaultArg || process.env.OBSIDIAN_VAULT ? vaultDir : findVaultForPath(cwdCandidate, loadConfiguredVaults());
+      const matched = configLib.resolveVaultDir(vaultArg, cfg, { cwd: cwdCandidate });
       if (!matched) return 0;
       vaultDir = matched;
       targets = collectChangedMdInVault(vaultDir);
@@ -396,14 +310,9 @@ async function main(rawArgv = process.argv.slice(2)) {
     return 2;
   }
 
-  const fallbackArgs = ['--vault', vaultDir];
-  if (check) fallbackArgs.push('--check');
-  if (diff) fallbackArgs.push('--diff');
-  if (quiet) fallbackArgs.push('--quiet');
-  for (const t of targets) fallbackArgs.push(t);
-
   return runSingleVault(vaultDir, '', {
-    flags, targets, backend, role, check, diff, hook, quiet, noLaunch, rawFallbackArgs: fallbackArgs,
+    targets, backend, role, check, diff, hook, quiet, noLaunch,
+    rawFallbackArgs: fallbackArgsFor(vaultDir, { check, diff, quiet, targets }),
   });
 }
 
@@ -415,8 +324,12 @@ async function runSingleVault(vaultDir, vaultLabel, opts) {
   }
 
   const relPaths = collectTargetRelPaths(vaultDir, targets);
+  const prefix = vaultLabel ? `[${vaultLabel}] ` : '';
   if (relPaths.length === 0) {
-    if (!quiet) console.log(`Obsidian Linter (CLI): ${vaultLabel ? `[${vaultLabel}] ` : ''}0 file(s) checked, 0 ${check ? 'would change' : 'changed'}, 0 error(s).`);
+    formatLintResult({
+      considered: 0, changed: [], errors: [], version: '(CLI)',
+      check, quiet, hook, prefix,
+    });
     return 0;
   }
 
@@ -432,7 +345,14 @@ async function runSingleVault(vaultDir, vaultLabel, opts) {
     return runHeadlessFallback(rawFallbackArgs);
   }
 
-  printCliResult(res, { check, diff, quiet, hook, vaultLabel });
+  formatLintResult({
+    considered: res.considered,
+    changed: res.changed,
+    errors: res.errors,
+    version: `${res.version || 'CLI'} (CLI)`,
+    check, diff, quiet, hook, prefix,
+    diffs: res.diffs,
+  });
   return res.exitCode;
 }
 
@@ -444,22 +364,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  REPO_ROOT,
-  getObsidianJsonPath,
-  readObsidianJson,
-  findObsidianCli,
-  findObsidianExe,
-  loadSyncConfig,
-  detectRole,
-  findRegisteredVault,
-  parseArgs,
-  resolveVaultDir,
-  vaultPathOf,
-  collectTargetRelPaths,
-  parseEvalOutput,
-  ensureObsidianRunning,
-  ensureVaultLinterReady,
-  buildBatchLintEvalCode,
   lintVaultViaCli,
   main,
 };

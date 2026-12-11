@@ -17,63 +17,98 @@
 //      via CLI `eval` if `obsidian://open` restored/focused a window.
 
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
+const configLib = require('./lib/config.cjs');
+const fsLib = require('./lib/fs.cjs');
+const processLib = require('./lib/process.cjs');
+const { parseEvalOutput } = require('./lib/obsidian-eval.cjs');
+
 const SW_SHOWMINNOACTIVE = 7;
 
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function getObsidianJsonPath() {
-  if (process.env.OBSIDIAN_JSON_PATH) return process.env.OBSIDIAN_JSON_PATH;
-  if (process.platform === 'win32') {
-    return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'obsidian', 'obsidian.json');
-  }
-  if (process.platform === 'darwin') {
-    return path.join(os.homedir(), 'Library', 'Application Support', 'obsidian', 'obsidian.json');
-  }
-  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'obsidian', 'obsidian.json');
+function getObsidianJsonPath(opts = {}) {
+  const env = opts.env || process.env;
+  if (env.OBSIDIAN_JSON_PATH) return env.OBSIDIAN_JSON_PATH;
+  return path.join(configLib.appConfigDir({
+    env,
+    platform: opts.platform || process.platform,
+    homedir: opts.homedir,
+    homeDir: opts.homeDir,
+    home: opts.home,
+  }), 'obsidian.json');
 }
 
 function readObsidianJson(filePath = getObsidianJsonPath()) {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return null;
-  }
+  return fsLib.tryReadJson(filePath).parsed ?? null;
+}
+
+// Every vault registered in obsidian.json: [{id, path, name, open}] with
+// resolved absolute paths. An absent/unreadable registry yields [].
+function registeredVaults(obsJson = readObsidianJson()) {
+  if (!obsJson || typeof obsJson !== 'object' || !obsJson.vaults || typeof obsJson.vaults !== 'object') return [];
+  return Object.entries(obsJson.vaults)
+    .filter(([, entry]) => entry && entry.path)
+    .map(([id, entry]) => ({
+      id,
+      path: path.resolve(entry.path),
+      name: path.basename(entry.path),
+      open: Boolean(entry.open),
+    }));
+}
+
+function openVaultPaths(obsJson) {
+  return registeredVaults(obsJson).filter((v) => v.open).map((v) => v.path);
+}
+
+function findRegisteredVault(vaultDir, obsJson = readObsidianJson()) {
+  const target = configLib.pathKey(vaultDir);
+  return registeredVaults(obsJson).find((v) => configLib.pathKey(v.path) === target) || null;
+}
+
+// Standard Windows install locations for one Obsidian binary name.
+function obsidianInstallCandidates(env, opts, filename) {
+  const home = configLib.homeDirOf(opts);
+  return [
+    path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Programs', 'Obsidian', filename),
+    path.join(env.ProgramFiles || 'C:\\Program Files', 'Obsidian', filename),
+  ];
+}
+
+function findOnPath(name, opts, platform, env, exists) {
+  // PATH walk only: the mise fallback of lib/process.which is disabled so
+  // discovery never spawns `mise which` for the Obsidian binaries.
+  return processLib.which(name, {
+    env,
+    platform,
+    homedir: opts.homedir,
+    homeDir: opts.homeDir,
+    home: opts.home,
+    existsSync: exists,
+    spawnSync: opts.spawnSync,
+    misePath: null,
+  });
 }
 
 function findObsidianCli(opts = {}) {
   const platform = opts.platform || process.platform;
   const env = opts.env || process.env;
   const exists = opts.existsSync || fs.existsSync;
-  const runSync = opts.spawnSync || spawnSync;
 
   if (env.OBSIDIAN_CLI && exists(env.OBSIDIAN_CLI)) {
     return env.OBSIDIAN_CLI;
   }
   if (platform === 'win32') {
-    const candidates = [
-      path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'Obsidian', 'Obsidian.com'),
-      path.join(env.ProgramFiles || 'C:\\Program Files', 'Obsidian', 'Obsidian.com'),
-    ];
-    for (const c of candidates) {
+    for (const c of obsidianInstallCandidates(env, opts, 'Obsidian.com')) {
       if (exists(c)) return c;
     }
-    const r = runSync('where', ['Obsidian.com'], { encoding: 'utf8', windowsHide: true });
-    if (r && r.status === 0 && (r.stdout || '').trim()) return r.stdout.trim().split(/\r?\n/)[0].trim();
-    return null;
+    return findOnPath('Obsidian.com', opts, platform, env, exists);
   }
   if (platform === 'darwin') {
     const macBin = '/Applications/Obsidian.app/Contents/MacOS/obsidian';
     if (exists(macBin)) return macBin;
   }
-  const r = runSync('which', ['obsidian'], { encoding: 'utf8' });
-  if (r && r.status === 0 && (r.stdout || '').trim()) return r.stdout.trim().split(/\r?\n/)[0].trim();
-  return null;
+  return findOnPath('obsidian', opts, platform, env, exists);
 }
 
 function findObsidianExe(opts = {}) {
@@ -85,14 +120,12 @@ function findObsidianExe(opts = {}) {
     return env.OBSIDIAN_EXE;
   }
   if (platform === 'win32') {
-    const candidates = [
-      path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'Obsidian', 'Obsidian.exe'),
-      path.join(env.ProgramFiles || 'C:\\Program Files', 'Obsidian', 'Obsidian.exe'),
-    ];
-    for (const c of candidates) {
+    for (const c of obsidianInstallCandidates(env, opts, 'Obsidian.exe')) {
       if (exists(c)) return c;
     }
-    return null;
+    // Same PATH fallback as the CLI finder: an Obsidian on PATH but not in
+    // a standard install dir must still be launchable.
+    return findOnPath('Obsidian.exe', opts, platform, env, exists);
   }
   if (platform === 'darwin') return 'open';
   return 'obsidian';
@@ -121,32 +154,33 @@ function isObsidianRunning(opts = {}) {
 }
 
 function runObsidianCli(cliPath, args, opts = {}) {
-  const runSync = opts.spawnSync || spawnSync;
-  const r = runSync(cliPath, args, {
-    encoding: 'utf8',
+  return processLib.runSync(cliPath, args, {
     timeout: opts.timeout || 30000,
-    windowsHide: true,
+    ...(typeof opts.spawnSync === 'function' ? { spawnSync: opts.spawnSync } : {}),
   });
-  return {
-    status: r.error ? -1 : r.status,
-    stdout: (r.stdout || '').trim(),
-    stderr: (r.stderr || '').trim(),
-    out: `${r.stdout || ''}${r.stderr || ''}`.trim(),
-    error: r.error || null,
-  };
 }
 
-function buildWindowsMinimizedLaunchScript(exePath) {
-  const escaped = String(exePath).replace(/'/g, "''");
-  return `
-$ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Threading;
-public static class ObsidianLauncher {
+// Run `eval` code in one vault through the Obsidian CLI:
+// [vault=<name>, 'eval', 'code=<code>'] (the vault argument is omitted
+// when vaultName is falsy). opts.runCli (the (cliPath, args, opts) runner
+// shape used across this module) replaces runObsidianCli in tests/callers
+// that inject their own transport.
+function evalInVault(cliPath, vaultName, code, opts = {}) {
+  const runner = typeof opts.runCli === 'function' ? opts.runCli : runObsidianCli;
+  const args = [];
+  if (vaultName) args.push(`vault=${vaultName}`);
+  args.push('eval', `code=${code}`);
+  return runner(cliPath, args, { timeout: opts.timeout });
+}
+
+// One PowerShell/C# template for both Windows helpers; they differ only in
+// the extra launch method (launch kind) and the final entry-point call.
+function buildWindowsScript(kind, exePath) {
+  const isLaunch = kind === 'launch';
+  const className = isLaunch ? 'ObsidianLauncher' : 'ObsidianMinimizer';
+  const minimizeMethod = isLaunch ? 'MinimizeObsidianWindows' : 'MinimizeAll';
+  const escaped = String(exePath || '').replace(/'/g, "''");
+  const launchMembers = isLaunch ? `
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct STARTUPINFO {
         public int cb;
@@ -175,7 +209,6 @@ public static class ObsidianLauncher {
         public int dwProcessId;
         public int dwThreadId;
     }
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool CreateProcess(
         string lpApplicationName,
@@ -190,29 +223,8 @@ public static class ObsidianLauncher {
         out PROCESS_INFORMATION lpProcessInformation);
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr hObject);
-    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
-
-    public static int MinimizeObsidianWindows() {
-        var pids = new HashSet<uint>();
-        foreach (var p in Process.GetProcessesByName("Obsidian")) pids.Add((uint)p.Id);
-        int count = 0;
-        if (pids.Count == 0) return 0;
-        EnumWindows((hWnd, lParam) => {
-            uint pid = 0;
-            GetWindowThreadProcessId(hWnd, out pid);
-            if (pids.Contains(pid) && IsWindowVisible(hWnd) && !IsIconic(hWnd)) {
-                ShowWindowAsync(hWnd, ${SW_SHOWMINNOACTIVE});
-                count++;
-            }
-            return true;
-        }, IntPtr.Zero);
-        return count;
-    }
-
+` : '';
+  const launchMethod = isLaunch ? `
     public static int StartMinimizedNoActivate(string exePath) {
         STARTUPINFO si = new STARTUPINFO();
         si.cb = Marshal.SizeOf(si);
@@ -227,36 +239,34 @@ public static class ObsidianLauncher {
         // Electron ignores STARTUPINFO.wShowWindow when creating its BrowserWindow;
         // catch the window as soon as it appears and minimize without activating.
         for (int i = 0; i < 60; i++) {
-            if (MinimizeObsidianWindows() > 0) {
+            if (${minimizeMethod}() > 0) {
                 Thread.Sleep(250);
-                MinimizeObsidianWindows();
+                ${minimizeMethod}();
                 break;
             }
             Thread.Sleep(50);
         }
         return pid;
     }
-}
-'@
-[ObsidianLauncher]::StartMinimizedNoActivate('${escaped}')
-`.trim();
-}
-
-function buildWindowsMinimizeScript() {
+` : '';
+  const finalCall = isLaunch
+    ? `[ObsidianLauncher]::StartMinimizedNoActivate('${escaped}')`
+    : '[ObsidianMinimizer]::MinimizeAll()';
   return `
-Add-Type -TypeDefinition @'
+${isLaunch ? `$ErrorActionPreference = 'Stop'\n` : ''}Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-public static class ObsidianMinimizer {
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+${isLaunch ? 'using System.Threading;\n' : ''}public static class ${className} {
+${launchMembers}    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
-    public static int MinimizeAll() {
+
+    public static int ${minimizeMethod}() {
         var pids = new HashSet<uint>();
         foreach (var p in Process.GetProcessesByName("Obsidian")) pids.Add((uint)p.Id);
         int count = 0;
@@ -272,10 +282,18 @@ public static class ObsidianMinimizer {
         }, IntPtr.Zero);
         return count;
     }
-}
+${launchMethod}}
 '@
-[ObsidianMinimizer]::MinimizeAll()
+${finalCall}
 `.trim();
+}
+
+function buildWindowsMinimizedLaunchScript(exePath) {
+  return buildWindowsScript('launch', exePath);
+}
+
+function buildWindowsMinimizeScript() {
+  return buildWindowsScript('minimize');
 }
 
 function minimizeObsidianWindowsWin32(opts = {}) {
@@ -342,12 +360,8 @@ function launchObsidianMinimized(exePath, opts = {}) {
 }
 
 function minimizeObsidianWindows(cliPath, vaultName = null, opts = {}) {
-  const runner = opts.runCli || runObsidianCli;
   const code = '(()=>{try{const {remote}=require("electron");const wins=remote?.BrowserWindow?.getAllWindows?.()||[];let n=0;for(const w of wins){if(!w.isMinimized()){w.minimize();n++;}}return JSON.stringify({ok:true,minimized:n,total:wins.length});}catch(e){return JSON.stringify({ok:false,error:String(e)});}})()';
-  const args = [];
-  if (vaultName) args.push(`vault=${vaultName}`);
-  args.push('eval', `code=${code}`);
-  const cliRes = runner(cliPath, args, { timeout: 10000 });
+  const cliRes = evalInVault(cliPath, vaultName, code, { runCli: opts.runCli, timeout: 10000 });
   if ((opts.platform || process.platform) === 'win32' && !opts.skipWin32Minimize) {
     minimizeObsidianWindowsWin32(opts);
   }
@@ -356,7 +370,7 @@ function minimizeObsidianWindows(cliPath, vaultName = null, opts = {}) {
 
 function ensureObsidianRunning(cliPath, opts = {}) {
   const runner = opts.runCli || runObsidianCli;
-  const wait = opts.sleep || sleepSync;
+  const wait = opts.sleep || processLib.sleep;
   const runningNow = isObsidianRunning(opts);
 
   if (runningNow) {
@@ -368,14 +382,11 @@ function ensureObsidianRunning(cliPath, opts = {}) {
       return { ok: false, launched: false, reason: ping.out || 'Obsidian process is running but CLI did not respond (--no-launch)' };
     }
     // Process is running (possibly still starting up); wait briefly for CLI before giving up.
-    const timeoutMs = opts.launchTimeoutMs ?? 30000;
-    const pollMs = opts.pollMs ?? 500;
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      wait(pollMs);
+    const found = processLib.pollUntil(() => {
       const r = runner(cliPath, ['version'], { timeout: 10000 });
-      if (r.status === 0 && r.stdout) return { ok: true, launched: false, version: r.stdout };
-    }
+      return r.status === 0 && r.stdout ? { version: r.stdout } : null;
+    }, { timeoutMs: opts.launchTimeoutMs ?? 30000, intervalMs: opts.pollMs ?? 500, sleep: wait });
+    if (found) return { ok: true, launched: false, version: found.version };
     return { ok: false, launched: false, reason: ping.out || 'Obsidian process is running but CLI timed out' };
   }
 
@@ -391,19 +402,15 @@ function ensureObsidianRunning(cliPath, opts = {}) {
     return { ok: false, launched: false, reason: `failed to launch Obsidian minimized: ${launchRes.reason}` };
   }
 
-  const timeoutMs = opts.launchTimeoutMs ?? 30000;
-  const pollMs = opts.pollMs ?? 500;
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    wait(pollMs);
+  const found = processLib.pollUntil(() => {
     const r = runner(cliPath, ['version'], { timeout: 10000 });
-    if (r.status === 0 && r.stdout) {
-      if (opts.minimizeAfterLaunch !== false) {
-        minimizeObsidianWindows(cliPath, null, opts);
-      }
-      return { ok: true, launched: true, version: r.stdout };
+    if (r.status !== 0 || !r.stdout) return null;
+    if (opts.minimizeAfterLaunch !== false) {
+      minimizeObsidianWindows(cliPath, null, opts);
     }
-  }
+    return { version: r.stdout };
+  }, { timeoutMs: opts.launchTimeoutMs ?? 30000, intervalMs: opts.pollMs ?? 500, sleep: wait });
+  if (found) return { ok: true, launched: true, version: found.version };
   return { ok: false, launched: true, reason: 'timed out waiting for Obsidian CLI after minimized launch' };
 }
 
@@ -421,7 +428,7 @@ function openVaultMinimized(vaultDir, opts = {}) {
   const cliPath = opts.cliPath || findObsidianCli(opts);
   const vaultName = opts.vaultName || path.basename(path.resolve(vaultDir));
   const runner = opts.runCli || runObsidianCli;
-  const wait = opts.sleep || sleepSync;
+  const wait = opts.sleep || processLib.sleep;
 
   // Never let obsidian://open be the thing that launches Obsidian.
   if (cliPath) {
@@ -432,8 +439,8 @@ function openVaultMinimized(vaultDir, opts = {}) {
     // If the vault is already open and reachable via CLI, do not fire obsidian://open at all.
     // Note: Obsidian.com exits 0 even when printing "Error: ..." on an unopened vault, so
     // require a real "=> " eval response.
-    const probe = runner(cliPath, [`vault=${vaultName}`, 'eval', 'code=app.vault.getName()'], { timeout: 10000 });
-    if (probe.status === 0 && /(?:^|\r?\n)=> /.test(probe.stdout || '')) {
+    const probe = evalInVault(cliPath, vaultName, 'app.vault.getName()', { runCli: runner, timeout: 10000 });
+    if (probe.status === 0 && parseEvalOutput(probe.stdout) !== null) {
       return { ok: true, status: 0, alreadyOpen: true, launched: running.launched, out: probe.stdout };
     }
   } else if (!isObsidianRunning(opts)) {
@@ -457,48 +464,31 @@ function openVaultMinimized(vaultDir, opts = {}) {
 
   // Re-minimize via CLI + Win32 once the vault responds, in case obsidian://open restored/focused the window.
   if (cliPath && opts.keepMinimized !== false) {
-    const timeoutMs = opts.minimizeTimeoutMs ?? 15000;
-    const pollMs = opts.pollMs ?? 250;
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
+    processLib.pollUntil(() => {
       const m = minimizeObsidianWindows(cliPath, vaultName, opts);
-      if (m.status === 0 && /(?:^|\r?\n)=> /.test(m.stdout || '')) break;
-      wait(pollMs);
-    }
+      return m.status === 0 && parseEvalOutput(m.stdout) !== null ? true : null;
+    }, { timeoutMs: opts.minimizeTimeoutMs ?? 15000, intervalMs: opts.pollMs ?? 250, sleep: wait });
   } else if (opts.keepMinimized !== false && (opts.platform || process.platform) === 'win32' && !opts.skipWin32Minimize) {
     minimizeObsidianWindowsWin32(opts);
   }
   return { ok: true, status: 0, alreadyOpen: false, out: '' };
 }
 
-function stopObsidian(opts = {}) {
-  const platform = opts.platform || process.platform;
-  const runSync = opts.spawnSync || spawnSync;
-  if (platform === 'win32') {
-    return runSync('taskkill', ['/IM', 'Obsidian.exe', '/F'], { encoding: 'utf8', windowsHide: true });
-  }
-  if (platform === 'darwin') {
-    return runSync('pkill', ['-x', 'Obsidian'], { encoding: 'utf8' });
-  }
-  return runSync('pkill', ['-x', 'obsidian'], { encoding: 'utf8' });
-}
-
 module.exports = {
-  SW_SHOWMINNOACTIVE,
-  sleepSync,
   getObsidianJsonPath,
   readObsidianJson,
+  registeredVaults,
+  openVaultPaths,
+  findRegisteredVault,
   findObsidianCli,
   findObsidianExe,
   isObsidianRunning,
   runObsidianCli,
-  buildWindowsMinimizedLaunchScript,
-  buildWindowsMinimizeScript,
+  evalInVault,
   minimizeObsidianWindowsWin32,
   launchObsidianMinimized,
   minimizeObsidianWindows,
   ensureObsidianRunning,
   openVaultUriRaw,
   openVaultMinimized,
-  stopObsidian,
 };

@@ -3,25 +3,21 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const agentHook = require('./agent-hook.cjs');
+const configLib = require('../lib/config.cjs');
+const { tmpDir, cleanupDir, installFakeLinter } = require('../lib/test-helpers.cjs');
 
 const HOOK_CJS = path.join(__dirname, 'agent-hook.cjs');
-const FAKE_LINTER_DIR = path.join(__dirname, '..', 'obsidian-linter', 'fixtures', 'fake-linter');
 
-function tmpDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
-
-function installFakeLinter(vaultDir) {
-  const pluginDir = path.join(vaultDir, '.obsidian', 'plugins', 'obsidian-linter');
-  fs.mkdirSync(pluginDir, { recursive: true });
-  for (const name of ['main.js', 'manifest.json', 'styles.css']) {
-    fs.copyFileSync(path.join(FAKE_LINTER_DIR, name), path.join(pluginDir, name));
-  }
+// Fast-path guard shared by the cases below: counts loader invocations and
+// fails loudly if the linter is ever loaded on the fast path.
+function explodingLoader() {
+  const loader = { calls: 0 };
+  loader.loadLinter = () => { loader.calls++; throw new Error('linter must not load'); };
+  return loader;
 }
 
 describe('agent-hook payload normalisation', () => {
@@ -93,10 +89,14 @@ describe('agent-hook payload normalisation', () => {
     assert.deepEqual(agentHook.parseArgs(['--harness=opencode', '--event=post-edit']),
       { harness: 'opencode', event: 'post-edit' });
   });
+
+  it('parseArgs throws on an unknown harness instead of guessing', () => {
+    assert.throws(() => agentHook.parseArgs(['--harness', 'bogus']), /unknown harness: bogus/);
+  });
 });
 
-describe('agent-hook vault loading (plain fs)', () => {
-  it('resolves vaults from tracked + local config and env extras', () => {
+describe('hook vault loading (lib/config loadHookVaultPaths)', () => {
+  it('resolves vaults from tracked + local config, env extras, and OBSIDIAN_VAULT union', () => {
     const repo = tmpDir('agent-hook-config-');
     const home = tmpDir('agent-hook-home-');
     try {
@@ -108,37 +108,38 @@ describe('agent-hook vault loading (plain fs)', () => {
         vaults: [{ folder: 'Notes', remoteVault: 'Notes' }],
       }), 'utf8');
       const extra = path.join(repo, 'extra-vault');
-      const paths = agentHook.loadVaultPaths({
+      const scratch = path.join(repo, 'scratch-vault');
+      const paths = configLib.loadHookVaultPaths({
         repoRoot: repo,
         homedir: home,
-        env: { OBSIDIAN_LINT_EXTRA_VAULTS: extra },
+        env: { OBSIDIAN_LINT_EXTRA_VAULTS: extra, OBSIDIAN_VAULT: scratch },
       });
-      assert.deepEqual(paths, [path.join(home, 'Obsidian', 'Notes'), extra]);
+      assert.deepEqual(paths, [path.join(home, 'Obsidian', 'Notes'), extra, scratch]);
     } finally {
-      fs.rmSync(repo, { recursive: true, force: true });
-      fs.rmSync(home, { recursive: true, force: true });
+      cleanupDir(repo);
+      cleanupDir(home);
     }
   });
 });
 
 describe('agent-hook fast path', () => {
   it('exits 0 without loading the linter when the note is outside every vault', async () => {
-    let loaderCalls = 0;
+    const loader = explodingLoader();
     const vault = path.resolve('C:\\Users\\user\\Obsidian\\Notes');
     const res = await agentHook.runHook({
       harness: 'claude', event: 'post-edit',
       payload: { tool_input: { file_path: 'C:\\elsewhere\\Note.md' }, cwd: 'C:\\elsewhere' },
     }, {
       vaultPaths: [vault],
-      loadLinter: () => { loaderCalls++; throw new Error('linter must not load'); },
+      loadLinter: loader.loadLinter,
     });
     assert.equal(res.exitCode, 0);
     assert.equal(res.stdout, '');
-    assert.equal(loaderCalls, 0);
+    assert.equal(loader.calls, 0);
   });
 
   it('exits 0 without loading the linter for a non-Markdown path inside a vault', async () => {
-    let loaderCalls = 0;
+    const loader = explodingLoader();
     const vault = tmpDir('agent-hook-vault-');
     try {
       const res = await agentHook.runHook({
@@ -146,37 +147,37 @@ describe('agent-hook fast path', () => {
         payload: { tool_input: { file_path: path.join(vault, 'image.png') }, cwd: vault },
       }, {
         vaultPaths: [vault],
-        loadLinter: () => { loaderCalls++; throw new Error('linter must not load'); },
+        loadLinter: loader.loadLinter,
       });
       assert.equal(res.exitCode, 0);
-      assert.equal(loaderCalls, 0);
-    } finally { fs.rmSync(vault, { recursive: true, force: true }); }
+      assert.equal(loader.calls, 0);
+    } finally { cleanupDir(vault); }
   });
 
   it('exits 0 without loading the linter on Stop outside a vault; agy still prints {}', async () => {
-    let loaderCalls = 0;
+    const loader = explodingLoader();
     const res = await agentHook.runHook({
       harness: 'agy', event: 'stop',
       payload: { cwd: 'C:\\elsewhere', workspacePaths: ['C:\\elsewhere'] },
     }, {
       vaultPaths: [path.resolve('C:\\Users\\user\\Obsidian\\Notes')],
-      loadLinter: () => { loaderCalls++; throw new Error('linter must not load'); },
+      loadLinter: loader.loadLinter,
     });
     assert.equal(res.exitCode, 0);
     assert.equal(res.stdout, '{}\n');
-    assert.equal(loaderCalls, 0);
+    assert.equal(loader.calls, 0);
   });
 
   it('exits 0 with no file path on post-edit', async () => {
-    let loaderCalls = 0;
+    const loader = explodingLoader();
     const res = await agentHook.runHook({
       harness: 'claude', event: 'post-edit', payload: { cwd: 'C:\\vault' },
     }, {
       vaultPaths: ['C:\\vault'],
-      loadLinter: () => { loaderCalls++; throw new Error('linter must not load'); },
+      loadLinter: loader.loadLinter,
     });
     assert.equal(res.exitCode, 0);
-    assert.equal(loaderCalls, 0);
+    assert.equal(loader.calls, 0);
   });
 });
 
@@ -271,6 +272,24 @@ describe('agent-hook output contracts (injected runner)', () => {
     assert.match(res.stderr, /loader exploded/);
   });
 
+  it('a loader returning an object is not honoured as a runner (falls through to the real linter)', async () => {
+    let fakeCalls = 0;
+    const res = await agentHook.runHook({
+      harness: 'claude', event: 'post-edit',
+      payload: { tool_input: { file_path: note }, cwd: vault },
+    }, {
+      vaultPaths: [vault],
+      loadLinter: async () => ({
+        runLint: async () => { fakeCalls++; return { status: 2, stdout: '', stderr: 'from fake\n' }; },
+      }),
+    });
+    // The pre-shrink code honoured loaded.runLint / resolved other objects
+    // to a no-op success. Now only a function return counts as a runner;
+    // anything else falls through to the real obsidian-lint.cjs.
+    assert.equal(fakeCalls, 0);
+    assert.equal(res.lintedVaults.length, 1);
+  });
+
   it('groups files by vault and skips files outside every vault', async () => {
     const calls = [];
     const res = await agentHook.runHook({
@@ -311,7 +330,7 @@ describe('agent-hook CLI end-to-end (fake linter plugin)', () => {
         { tool_input: { file_path: notePath }, cwd: vaultDir }, vaultDir);
       assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
       assert.match(fs.readFileSync(notePath, 'utf8'), /^---\ntitle: Scratch\n/);
-    } finally { fs.rmSync(vaultDir, { recursive: true, force: true }); }
+    } finally { cleanupDir(vaultDir); }
   });
 
   it('agy post-edit lints the note and prints exactly {}', () => {
@@ -327,7 +346,7 @@ describe('agent-hook CLI end-to-end (fake linter plugin)', () => {
       assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
       assert.equal(r.stdout.trim(), '{}');
       assert.match(fs.readFileSync(notePath, 'utf8'), /^---\ntitle: Scratch\n/);
-    } finally { fs.rmSync(vaultDir, { recursive: true, force: true }); }
+    } finally { cleanupDir(vaultDir); }
   });
 
   it('opencode post-edit lints the note via { filePaths, cwd }', () => {
@@ -340,7 +359,7 @@ describe('agent-hook CLI end-to-end (fake linter plugin)', () => {
         { filePaths: [notePath], cwd: vaultDir }, vaultDir);
       assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
       assert.match(fs.readFileSync(notePath, 'utf8'), /^---\ntitle: Scratch\n/);
-    } finally { fs.rmSync(vaultDir, { recursive: true, force: true }); }
+    } finally { cleanupDir(vaultDir); }
   });
 
   it('Claude Stop with cwd inside the vault lints changed notes (sweep)', () => {
@@ -353,7 +372,7 @@ describe('agent-hook CLI end-to-end (fake linter plugin)', () => {
         { cwd: vaultDir }, vaultDir);
       assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
       assert.match(fs.readFileSync(notePath, 'utf8'), /^---\ntitle: Swept\n/);
-    } finally { fs.rmSync(vaultDir, { recursive: true, force: true }); }
+    } finally { cleanupDir(vaultDir); }
   });
 
   it('a note that cannot be linted exits 2 for Claude but {} + 0 for agy', () => {
@@ -374,7 +393,7 @@ describe('agent-hook CLI end-to-end (fake linter plugin)', () => {
       assert.equal(agyRun.status, 0, `${agyRun.stdout}${agyRun.stderr}`);
       assert.equal(agyRun.stdout.trim(), '{}');
       assert.match(agyRun.stderr, /obsidian-linter/);
-    } finally { fs.rmSync(vaultDir, { recursive: true, force: true }); }
+    } finally { cleanupDir(vaultDir); }
   });
 
   it('outside every vault it is a fast no-op (exit 0, note untouched)', () => {
@@ -390,6 +409,6 @@ describe('agent-hook CLI end-to-end (fake linter plugin)', () => {
       });
       assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
       assert.equal(fs.readFileSync(notePath, 'utf8'), raw);
-    } finally { fs.rmSync(outside, { recursive: true, force: true }); }
+    } finally { cleanupDir(outside); }
   });
 });

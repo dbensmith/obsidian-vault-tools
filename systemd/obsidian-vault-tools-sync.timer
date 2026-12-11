@@ -2,7 +2,7 @@
 Description=Obsidian vault tools: periodic headless lint-then-sync
 
 [Timer]
-Unit=obsidian-vault-tools-sync.service
+Unit={{serviceUnit}}
 OnBootSec=2min
 OnUnitActiveSec={{syncInterval}}
 Persistent=true

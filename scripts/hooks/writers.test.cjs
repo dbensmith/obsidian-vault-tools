@@ -3,48 +3,22 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const writers = require('./writers.cjs');
+const {
+  FAKE_LINTER_DIR,
+  FAKE_NODE,
+  tmpDir,
+  cleanupDir,
+  fakeHomeOpts,
+  readJson,
+  writeJson,
+} = require('../lib/test-helpers.cjs');
 
 const SCRIPT = path.join(__dirname, 'agent-hook.cjs');
-const FAKE_NODE = process.platform === 'win32'
-  ? 'C:\\Users\\user\\AppData\\Local\\mise\\installs\\node\\26\\node.exe'
-  : '/home/user/.local/share/mise/installs/node/26/bin/node';
-
-function tmpHome() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'writers-home-'));
-}
-
-function cleanup(dir) {
-  fs.rmSync(dir, { recursive: true, force: true });
-}
-
-function tmpDirForResolve() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'writers-mise-'));
-}
-
-function baseOpts(home, extra = {}) {
-  return {
-    homedir: home,
-    nodePath: FAKE_NODE,
-    scriptPath: SCRIPT,
-    existsSync: () => true,
-    ...extra,
-  };
-}
-
-function readJson(file) {
-  return JSON.parse(fs.readFileSync(file, 'utf8'));
-}
-
-function writeJson(file, obj) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
-}
 
 const cmdFor = (harness, event) => writers.buildHookCommand(FAKE_NODE, SCRIPT, harness, event, {});
 
@@ -58,9 +32,9 @@ describe('buildHookCommand', () => {
 
 describe('Claude writer', () => {
   it('fresh file: creates PostToolUse (matcher, timeout 60) and Stop (no matcher)', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const opts = baseOpts(home);
+      const opts = fakeHomeOpts(home);
       const r1 = writers.writeClaudeHooks(opts);
       assert.equal(r1.status, 'changed', JSON.stringify(r1.reasons));
       const file = writers.claudeSettingsPath(opts);
@@ -80,13 +54,13 @@ describe('Claude writer', () => {
       const r2 = writers.writeClaudeHooks(opts);
       assert.equal(r2.status, 'ok');
       assert.equal(fs.readFileSync(file, 'utf8'), before);
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 
   it('preserves unrelated hooks/settings and removes old obsidian-lint.cjs hooks', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const opts = baseOpts(home);
+      const opts = fakeHomeOpts(home);
       const file = writers.claudeSettingsPath(opts);
       const unrelated = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo keep-me', timeout: 10 }] };
       writeJson(file, {
@@ -111,13 +85,13 @@ describe('Claude writer', () => {
       assert.equal(all, false);
       assert.equal(settings.hooks.PostToolUse.some((g) => g.matcher === 'Write|Edit|MultiEdit'), true);
       assert.equal(writers.writeClaudeHooks(opts).status, 'ok');
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 
   it('check mode reports drift (missing, stale node, old hooks) without writing', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const opts = baseOpts(home);
+      const opts = fakeHomeOpts(home);
       const file = writers.claudeSettingsPath(opts);
       // Missing entirely.
       let r = writers.checkClaudeHooks(opts);
@@ -146,26 +120,26 @@ describe('Claude writer', () => {
       r = writers.checkClaudeHooks(opts);
       assert.equal(r.status, 'drift');
       assert.match(r.reasons.join(';'), /extra old obsidian-lint\.cjs/);
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 
   it('check mode reports a hook path that does not exist', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const opts = baseOpts(home);
+      const opts = fakeHomeOpts(home);
       writers.writeClaudeHooks(opts);
-      const r = writers.writeClaudeHooks({ ...opts, checkOnly: true, existsSync: (p) => p !== SCRIPT && !(process.platform === 'win32' && p === SCRIPT.replace(/\\/g, '/')) });
+      const r = writers.writeClaudeHooks({ ...opts, check: true, existsSync: (p) => p !== SCRIPT && !(process.platform === 'win32' && p === SCRIPT.replace(/\\/g, '/')) });
       assert.equal(r.status, 'drift');
       assert.match(r.reasons.join(';'), /does not exist/);
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 });
 
 describe('Antigravity (agy) writer', () => {
   it('fresh file: owns obsidian-vault-tools group with flat Stop handlers', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const opts = baseOpts(home);
+      const opts = fakeHomeOpts(home);
       const r1 = writers.writeAgyHooks(opts);
       assert.equal(r1.status, 'changed', JSON.stringify(r1.reasons));
       const file = writers.agyHooksPath(opts);
@@ -179,13 +153,13 @@ describe('Antigravity (agy) writer', () => {
       // Stop is FLAT: the entry itself is the hook (no matcher/hooks wrapper).
       assert.deepEqual(group.Stop, [{ type: 'command', command: cmdFor('agy', 'stop'), timeout: 60 }]);
       assert.equal(writers.writeAgyHooks(opts).status, 'ok');
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 
   it('preserves other groups, removes old obsidian-lint hooks from them', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const opts = baseOpts(home);
+      const opts = fakeHomeOpts(home);
       const file = writers.agyHooksPath(opts);
       writeJson(file, {
         'my-group': {
@@ -208,13 +182,13 @@ describe('Antigravity (agy) writer', () => {
       assert.equal(hooks['legacy-group'], undefined);
       assert.equal(hooks['obsidian-vault-tools'].enabled, true);
       assert.equal(writers.writeAgyHooks(opts).status, 'ok');
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 
   it('check mode reports drift (missing group, extra old hooks) without writing', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const opts = baseOpts(home);
+      const opts = fakeHomeOpts(home);
       const file = writers.agyHooksPath(opts);
       let r = writers.checkAgyHooks(opts);
       assert.equal(r.status, 'drift');
@@ -233,15 +207,15 @@ describe('Antigravity (agy) writer', () => {
       assert.equal(r.status, 'drift', JSON.stringify(r.reasons));
       assert.match(r.reasons.join(';'), /extra old obsidian-lint\.cjs/);
       assert.equal(fs.readFileSync(file, 'utf8'), tampered);
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 });
 
 describe('OpenCode writer', () => {
   it('fresh file: generated plugin with header and baked paths; second run ok', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const opts = baseOpts(home);
+      const opts = fakeHomeOpts(home);
       const r1 = writers.writeOpenCodePlugin(opts);
       assert.equal(r1.status, 'changed', JSON.stringify(r1.reasons));
       const file = writers.opencodePluginPath(opts);
@@ -258,13 +232,13 @@ describe('OpenCode writer', () => {
       assert.deepEqual(writers.parseBakedPaths(content), { nodePath: FAKE_NODE, scriptPath: SCRIPT });
       assert.equal(writers.writeOpenCodePlugin(opts).status, 'ok');
       assert.equal(fs.readFileSync(file, 'utf8'), content);
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 
   it('check mode reports drift on a stale baked node path, without writing', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const opts = baseOpts(home);
+      const opts = fakeHomeOpts(home);
       const file = writers.opencodePluginPath(opts);
       let r = writers.checkOpenCodePlugin(opts);
       assert.equal(r.status, 'drift');
@@ -277,26 +251,26 @@ describe('OpenCode writer', () => {
       assert.equal(r.status, 'drift', JSON.stringify(r.reasons));
       assert.match(r.reasons.join(';'), /stale node path/);
       assert.equal(fs.readFileSync(file, 'utf8'), tampered);
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 
   it('generated plugin passes node --check as an ES module', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const opts = baseOpts(home);
+      const opts = fakeHomeOpts(home);
       writers.writeOpenCodePlugin(opts);
       const content = fs.readFileSync(writers.opencodePluginPath(opts), 'utf8');
       const mjs = path.join(home, 'plugin-copy.mjs');
       fs.writeFileSync(mjs, content, 'utf8');
       const r = spawnSync(process.execPath, ['--check', mjs], { encoding: 'utf8' });
       assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 });
 
 describe('resolveNodePath', () => {
   function fakeMiseTree(major) {
-    const dataDir = tmpDirForResolve();
+    const dataDir = tmpDir('writers-mise-');
     const stableDir = path.join(dataDir, 'installs', 'node', String(major));
     const bin = process.platform === 'win32'
       ? path.join(stableDir, 'node.exe')
@@ -316,13 +290,13 @@ describe('resolveNodePath', () => {
         nodeVersion: '26.15.0',
       });
       assert.equal(got, bin);
-    } finally { cleanup(dataDir); }
+    } finally { cleanupDir(dataDir); }
   });
 
   it('infers the data dir from mise where (installs/node/<version>)', () => {
     const { dataDir, bin } = fakeMiseTree(26);
     try {
-      const got = writers.resolveStableNodePath({
+      const got = writers.resolveNodePath({
         env: {},
         homedir: path.join(dataDir, 'fake-home'),
         platform: process.platform,
@@ -330,11 +304,11 @@ describe('resolveNodePath', () => {
         nodeVersion: '26.15.0',
       });
       assert.equal(got, bin);
-    } finally { cleanup(dataDir); }
+    } finally { cleanupDir(dataDir); }
   });
 
   it('falls back to mise which node, then to the running node', () => {
-    const dataDir = tmpDirForResolve();
+    const dataDir = tmpDir('writers-mise-');
     try {
       const empty = { env: { MISE_DATA_DIR: dataDir }, miseWhereNode: '', nodeVersion: '26.0.0' };
       assert.equal(
@@ -343,15 +317,15 @@ describe('resolveNodePath', () => {
       assert.equal(
         writers.resolveNodePath({ ...empty, miseWhichNode: '', execPath: '/running/node' }),
         '/running/node');
-    } finally { cleanup(dataDir); }
+    } finally { cleanupDir(dataDir); }
   });
 });
 
 describe('installAgentHooks orchestration', () => {
   it('skips harnesses that are not present (no config dir, not on PATH)', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const results = writers.installAgentHooks(baseOpts(home, {
+      const results = writers.installAgentHooks(fakeHomeOpts(home, {
         env: { PATH: '' },
         whichBinary: () => null,
         existsSync: (p) => fs.existsSync(p),
@@ -360,13 +334,13 @@ describe('installAgentHooks orchestration', () => {
         ['claude', 'skipped'], ['agy', 'skipped'], ['opencode', 'skipped'],
       ]);
       assert.equal(fs.existsSync(writers.claudeSettingsPath({ homedir: home })), false);
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 
   it('--harness overrides presence and selects only the named harnesses', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
-      const results = writers.installAgentHooks(baseOpts(home, {
+      const results = writers.installAgentHooks(fakeHomeOpts(home, {
         env: { PATH: '' }, harnesses: 'claude',
       }));
       const byHarness = Object.fromEntries(results.map((r) => [r.harness, r.status]));
@@ -374,26 +348,40 @@ describe('installAgentHooks orchestration', () => {
       assert.equal(byHarness.agy, 'skipped');
       assert.equal(byHarness.opencode, 'skipped');
       assert.equal(fs.existsSync(writers.claudeSettingsPath({ homedir: home })), true);
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
+  });
+
+  it('--harness bogus selects nothing instead of every detected harness', () => {
+    const home = tmpDir('writers-home-');
+    try {
+      assert.deepEqual(writers.parseHarnessList('bogus'), []);
+      const results = writers.installAgentHooks(fakeHomeOpts(home, {
+        env: { PATH: '' }, harnesses: 'bogus',
+      }));
+      assert.deepEqual(results.map((r) => [r.harness, r.status]), [
+        ['claude', 'skipped'], ['agy', 'skipped'], ['opencode', 'skipped'],
+      ]);
+      assert.equal(fs.existsSync(writers.claudeSettingsPath({ homedir: home })), false);
+    } finally { cleanupDir(home); }
   });
 
   it('installs for a harness whose config dir exists', () => {
-    const home = tmpHome();
+    const home = tmpDir('writers-home-');
     try {
       fs.mkdirSync(path.join(home, '.gemini'), { recursive: true });
-      const results = writers.installAgentHooks(baseOpts(home, {
+      const results = writers.installAgentHooks(fakeHomeOpts(home, {
         env: { PATH: '' }, whichBinary: () => null, existsSync: (p) => fs.existsSync(p),
       }));
       const byHarness = Object.fromEntries(results.map((r) => [r.harness, r.status]));
       assert.equal(byHarness.agy, 'changed');
       assert.equal(byHarness.claude, 'skipped');
       assert.equal(byHarness.opencode, 'skipped');
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 
   it('check mode runs the real installed commands against scratch notes', () => {
-    const home = tmpHome();
-    const fixture = path.join(__dirname, '..', 'obsidian-linter', 'fixtures', 'fake-linter');
+    const home = tmpDir('writers-home-');
+    const fixture = FAKE_LINTER_DIR;
     try {
       const opts = {
         homedir: home,
@@ -403,17 +391,17 @@ describe('installAgentHooks orchestration', () => {
         pluginSourceDir: fixture,
       };
       writers.installAgentHooks({ ...opts });
-      const results = writers.installAgentHooks({ ...opts, checkOnly: true });
+      const results = writers.installAgentHooks({ ...opts, check: true });
       assert.deepEqual(results.map((r) => r.status), ['ok', 'ok', 'ok'], JSON.stringify(results, null, 2));
       for (const r of results) assert.equal(r.scratch && r.scratch.ran, true, JSON.stringify(r));
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 
   it('check mode with a scratch runner verifies every installed hook once per event', () => {
-    const home = tmpHome();
-    const fixture = path.join(__dirname, '..', 'obsidian-linter', 'fixtures', 'fake-linter');
+    const home = tmpDir('writers-home-');
+    const fixture = FAKE_LINTER_DIR;
     try {
-      const opts = baseOpts(home, { harnesses: ['claude', 'agy', 'opencode'] });
+      const opts = fakeHomeOpts(home, { harnesses: ['claude', 'agy', 'opencode'] });
       writers.installAgentHooks(opts);
       const calls = [];
       const lintNote = (notePath) => {
@@ -421,9 +409,9 @@ describe('installAgentHooks orchestration', () => {
         const title = raw.match(/^#\s+(.+)$/m)[1].trim();
         fs.writeFileSync(notePath, `---\ntitle: ${title}\n---\n${raw}`, 'utf8');
       };
-      const results = writers.installAgentHooks(baseOpts(home, {
+      const results = writers.installAgentHooks(fakeHomeOpts(home, {
         harnesses: ['claude', 'agy', 'opencode'],
-        checkOnly: true,
+        check: true,
         pluginSourceDir: fixture,
         runHookCommand: (arg) => {
           calls.push([arg.harness, arg.event]);
@@ -437,7 +425,7 @@ describe('installAgentHooks orchestration', () => {
         ['claude', 'post-edit'], ['claude', 'stop'],
         ['opencode', 'post-edit'], ['opencode', 'stop'],
       ]);
-    } finally { cleanup(home); }
+    } finally { cleanupDir(home); }
   });
 });
 
@@ -482,7 +470,7 @@ describe('generated OpenCode plugin behaviour', () => {
   }
 
   it('V1 server(): tool.execute.after lints write/edit/patch paths, event dedupes turn-end per session', async () => {
-    const dir = tmpDirForResolve();
+    const dir = tmpDir('writers-mise-');
     const { script, log } = stubScript(dir);
     try {
       const plugin = await loadPlugin(dir, process.execPath, script);
@@ -519,11 +507,11 @@ describe('generated OpenCode plugin behaviour', () => {
       rows = await waitForLog(log, 5);
       assert.equal(rows.length, 5, JSON.stringify(rows));
       assert.deepEqual(rows[4].argv, ['--harness', 'opencode', '--event', 'stop']);
-    } finally { cleanup(dir); }
+    } finally { cleanupDir(dir); }
   });
 
   it('V2 setup(): ctx.tool.hook("execute.after") honours status/args.input; subscribe sweeps and dedupes; cleanup aborts', async () => {
-    const dir = tmpDirForResolve();
+    const dir = tmpDir('writers-mise-');
     const { script, log } = stubScript(dir);
     try {
       const plugin = await loadPlugin(dir, process.execPath, script);
@@ -560,11 +548,11 @@ describe('generated OpenCode plugin behaviour', () => {
 
       cleanupFn();
       assert.equal(seenSignal.aborted, true);
-    } finally { cleanup(dir); }
+    } finally { cleanupDir(dir); }
   });
 
   it('prefers Bun.spawn when Bun is present (argv array, JSON on stdin)', async () => {
-    const dir = tmpDirForResolve();
+    const dir = tmpDir('writers-mise-');
     const { script } = stubScript(dir);
     const calls = [];
     const previousBun = globalThis.Bun;
@@ -593,7 +581,7 @@ describe('generated OpenCode plugin behaviour', () => {
     } finally {
       if (previousBun === undefined) delete globalThis.Bun;
       else globalThis.Bun = previousBun;
-      cleanup(dir);
+      cleanupDir(dir);
     }
   });
 });

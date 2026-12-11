@@ -3,12 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { tmpDir, cleanupDir } = require('../lib/test-helpers.cjs');
 const { checkLinterRulesSync, syncLinterRules, CANONICAL_REL } = require('./rules-sync.cjs');
 
 test('rules-sync pushes the canonical data.json to EVERY configured vault', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-sync-test-'));
+  const tmp = tmpDir('rules-sync-');
   try {
     const notes = path.join(tmp, 'Notes');
     const work = path.join(tmp, 'Work');
@@ -49,12 +49,12 @@ test('rules-sync pushes the canonical data.json to EVERY configured vault', asyn
     assert.equal(fs.readFileSync(path.join(work, CANONICAL_REL), 'utf8'), canonical);
     assert.equal(fs.readFileSync(path.join(archive, CANONICAL_REL), 'utf8'), canonical);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    cleanupDir(tmp);
   }
 });
 
 test('rules-sync --check reports drift without writing, and defaults to the repo canonical rules', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-sync-check-'));
+  const tmp = tmpDir('rules-sync-');
   try {
     const vault = path.join(tmp, 'Notes');
     fs.mkdirSync(path.join(vault, path.dirname(CANONICAL_REL)), { recursive: true });
@@ -69,6 +69,22 @@ test('rules-sync --check reports drift without writing, and defaults to the repo
     // Default canonical path is this repo's tracked rules file
     assert.match(res.canonicalPath, /rules[/\\]obsidian-linter[/\\]data\.json$/);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    cleanupDir(tmp);
+  }
+});
+
+test('rules-sync reports vault-missing and throws on a missing canonical file', async () => {
+  const tmp = tmpDir('rules-sync-missing-');
+  try {
+    const cfg = { vaults: [{ folder: 'Ghost', path: path.join(tmp, 'Ghost') }] };
+    const res = await syncLinterRules(cfg, { check: true });
+    assert.deepEqual(res.vaultMissing, ['Ghost']);
+    assert.equal(res.status, 'drift');
+    assert.throws(
+      () => checkLinterRulesSync(cfg, { canonicalPath: path.join(tmp, 'absent.json') }),
+      /Canonical Linter data\.json missing/,
+    );
+  } finally {
+    cleanupDir(tmp);
   }
 });

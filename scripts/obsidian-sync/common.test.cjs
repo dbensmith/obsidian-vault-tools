@@ -1,8 +1,7 @@
 'use strict';
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const { parseSecretsTemplate } = require('../lib/secrets.cjs');
+const { fakeRunBatch: makeFakeRunBatch } = require('../lib/test-helpers.cjs');
 const common = require('./common.cjs');
 
 describe('common.cjs obLogin secret redaction', () => {
@@ -20,21 +19,11 @@ describe('common.cjs obLogin secret redaction', () => {
 
   const envWithRefs = { ...refs };
 
-  // Fake `op run` batch runner: resolves the references in the temp env
-  // file from a table and answers with the helper's JSON shape.
-  function fakeRunBatch(calls, overrides = {}) {
-    return (tmpFile, names) => {
-      if (calls) calls.push({ tmpFile, names: [...names] });
-      const parsed = parseSecretsTemplate(fs.readFileSync(tmpFile, 'utf8'));
-      const out = {};
-      for (const name of names) {
-        const refValue = parsed[name];
-        const byName = Object.keys(values).find((k) => refs[k] === refValue);
-        out[name] = overrides[name] !== undefined ? overrides[name] : (byName ? values[byName] : null);
-      }
-      return { status: 0, out: JSON.stringify(out) };
-    };
-  }
+  // Fake `op run` batch runner from lib/test-helpers: byRef is the
+  // reference->value table (here built by inverting refs/values), and
+  // per-name overrides win over it.
+  const byRef = Object.fromEntries(Object.entries(values).map(([name, value]) => [refs[name], value]));
+  const fakeRunBatch = (overrides = {}) => makeFakeRunBatch({ byRef, overrides });
 
   it('redacts password and --mfa value when ob returns non-zero', () => {
     const res = common.obLogin({}, {
@@ -97,7 +86,7 @@ describe('common.cjs obLogin secret redaction', () => {
       runBatch: (tmpFile, names) => {
         batches.push([...names]);
         mfaCounter++;
-        return fakeRunBatch(null, { OBSIDIAN_MFA: `code-${mfaCounter}` })(tmpFile, names);
+        return fakeRunBatch({ OBSIDIAN_MFA: `code-${mfaCounter}` })(tmpFile, names);
       },
       run: (cmd, args) => {
         loginArgs.push([...args]);
@@ -141,6 +130,19 @@ describe('common.cjs obLogin secret redaction', () => {
     });
     assert.equal(res.ok, true);
     assert.equal(batches, 0);
+  });
+
+  it('resolves login secrets from a getSecret-only deps fake (adaptSecrets loops it into a batch)', () => {
+    const res = common.obLogin({}, {
+      getSecret: (name) => values[name] || null,
+      run: (cmd, args) => {
+        assert.equal(cmd, 'ob');
+        assert.ok(args.includes(values.OBSIDIAN_PASSWORD));
+        assert.ok(args.includes(values.OBSIDIAN_MFA));
+        return { status: 0, out: 'signed in' };
+      },
+    });
+    assert.equal(res.ok, true);
   });
 
   it('fails without printing secret references when credentials cannot be resolved', () => {

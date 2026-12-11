@@ -16,10 +16,12 @@
 //   - config/plugin-data/<id>.json: tracked settings for other plugins,
 //     seeded only when the vault has no data.json for that plugin yet.
 //   - config/codescript-toolkit/update-plugins-startup.js: the CodeScript
-//     Toolkit startup script, seeded (never overwritten) at
-//     scripts/codescript-toolkit/update-plugins-startup.js in the vault;
-//     the seeded fix-require-modules settings point at it with an empty
-//     modules root, i.e. relative to the vault root.
+//     Toolkit startup script, seeded (never overwritten, and never at a
+//     second location) at the vault's own fix-require-modules settings
+//     (`startupScriptPath` joined with `modulesRoot` in that vault's
+//     data.json), falling back to
+//     scripts/codescript-toolkit/update-plugins-startup.js relative to
+//     the vault root when the vault has no such setting yet.
 //
 // Check mode (--check / opts.check) reports missing plugins and missing
 // seeded settings as drift, never downloads anything, and never reports a
@@ -27,8 +29,8 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
 const configLib = require('../lib/config.cjs');
+const fsLib = require('../lib/fs.cjs');
 
 const REPO_ROOT = configLib.REPO_ROOT;
 const CANONICAL_RULES_DATA = configLib.CANONICAL_RULES_DATA;
@@ -36,13 +38,17 @@ const PLUGINS_FILE = path.join(REPO_ROOT, 'config', 'plugins.json');
 const PLUGIN_DATA_DIR = path.join(REPO_ROOT, 'config', 'plugin-data');
 const CODE_SCRIPT_TOOLKIT_DIR = path.join(REPO_ROOT, 'config', 'codescript-toolkit');
 const STARTUP_SCRIPT_SOURCE = path.join(CODE_SCRIPT_TOOLKIT_DIR, 'update-plugins-startup.js');
-// Vault-relative (POSIX) destination of the seeded startup script. The
-// seeded fix-require-modules settings use an empty modulesRoot, so
-// startupScriptPath is resolved relative to the vault root.
+// Default vault-relative (POSIX) destination of the seeded startup script,
+// used only when the vault's own fix-require-modules settings name no
+// startupScriptPath. The seeded settings use an empty modulesRoot, so
+// their startupScriptPath resolves to exactly this path.
 const STARTUP_SCRIPT_DEST_REL = 'scripts/codescript-toolkit/update-plugins-startup.js';
 const REQUIRED_ASSETS = ['main.js', 'manifest.json'];
 const OPTIONAL_ASSETS = ['styles.css'];
 const LINTER_ID = 'obsidian-linter';
+// Vault-relative path of the canonical Linter rules inside a vault. This
+// module owns it (rules-sync.cjs derives its CANONICAL_REL from here).
+const LINTER_DATA_REL = path.join('.obsidian', 'plugins', LINTER_ID, 'data.json');
 const CODE_SCRIPT_PLUGIN_ID = 'fix-require-modules';
 
 const B1_SAFE_APP_SETTINGS = {
@@ -55,7 +61,7 @@ const B1_SAFE_APP_SETTINGS = {
 };
 
 function loadPluginsConfig(pluginsPath = PLUGINS_FILE) {
-  const parsed = JSON.parse(fs.readFileSync(pluginsPath, 'utf8'));
+  const parsed = fsLib.readJson(pluginsPath);
   const plugins = parsed && parsed.plugins;
   if (!Array.isArray(plugins) || plugins.length === 0) {
     throw new Error(`Plugins config ${pluginsPath} must list a non-empty "plugins" array`);
@@ -73,55 +79,53 @@ function loadPluginsConfig(pluginsPath = PLUGINS_FILE) {
   }
   return plugins.map((p) => ({ id: p.id, repo: p.repo }));
 }
-const loadPlugins = loadPluginsConfig;
-
+// The plugin list comes from opts.plugins when given, else the tracked
+// config/plugins.json. loadPluginsConfig(path) remains the way to read a
+// plugins file from an explicit path.
 function resolvePlugins(opts = {}) {
   if (Array.isArray(opts.plugins)) {
     return opts.plugins.map((p) => (typeof p === 'string' ? { id: p, repo: p } : { id: p.id, repo: p.repo }));
   }
-  if (opts.pluginsConfig && Array.isArray(opts.pluginsConfig.plugins)) {
-    return opts.pluginsConfig.plugins.map((p) => ({ id: p.id, repo: p.repo }));
-  }
-  return loadPluginsConfig(opts.pluginsPath || opts.pluginsFile || PLUGINS_FILE);
+  return loadPluginsConfig();
 }
 
 const REQUIRED_COMMUNITY_PLUGINS = loadPluginsConfig().map((p) => p.id);
 
-function readBuffer(filePath) {
-  try { return fs.readFileSync(filePath); } catch { return null; }
-}
-
-function ensureBytes(destPath, contentBuf, { check = false } = {}) {
-  const existing = readBuffer(destPath);
-  if (existing && existing.equals(contentBuf)) return 'ok';
-  if (check) return 'drift';
-  writeFileAtomic(destPath, contentBuf);
-  return 'changed';
+function readTextBuffer(filePath) {
+  const text = fsLib.readText(filePath);
+  return text === null ? null : Buffer.from(text, 'utf8');
 }
 
 // Seed-if-missing: an existing file is left exactly as it is.
-function ensureSeedBytes(destPath, contentBuf, { check = false } = {}) {
+function seedFileBytes(destPath, contentBuf, { check = false } = {}) {
   if (fs.existsSync(destPath)) return 'ok';
   if (check) return 'drift';
-  writeFileAtomic(destPath, contentBuf);
+  fsLib.writeAtomic(destPath, contentBuf);
   return 'changed';
 }
 
-function writeFileAtomic(destPath, contentBuf) {
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const tmpPath = `${destPath}.seed-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+// The one owner of "a vault's Linter data.json vs the canonical rules":
+// deployVaultConfig (via the plugins step) and rules-sync.cjs both go
+// through here so desktop setup writes each data.json exactly once.
+// Returns the pre-write state: 'ok' when the vault copy already matches
+// the canonical bytes, 'missing' when there is no vault copy, 'diverged'
+// when it differs, and 'vault-missing' when the vault directory itself
+// does not exist. With check:false a missing/diverged copy is pushed.
+// A missing canonical file always throws (fail closed): silently keeping
+// a stale vault copy is how divergent rules survive.
+function deployLinterRules(targetVaultDir, { check = false, canonicalPath = CANONICAL_RULES_DATA } = {}) {
+  const targetPath = path.join(targetVaultDir, LINTER_DATA_REL);
+  if (!fs.existsSync(targetVaultDir)) return { status: 'vault-missing', targetPath };
+  let canonicalBuf;
   try {
-    fs.writeFileSync(tmpPath, contentBuf);
-    fs.renameSync(tmpPath, destPath);
-  } catch (err) {
-    try { fs.rmSync(tmpPath, { force: true }); } catch { /* best effort */ }
-    throw err;
+    canonicalBuf = fs.readFileSync(canonicalPath);
+  } catch {
+    throw new Error(`Canonical Linter data.json missing: ${canonicalPath}`);
   }
-}
-
-function resolveFetch(opts = {}) {
-  return opts.fetch || opts.fetchFn || opts.fetchImpl || opts.download || opts.downloadFn
-    || opts.downloader || opts.httpFetch || globalThis.fetch;
+  const existed = fs.existsSync(targetPath);
+  const res = fsLib.writeTextIfChanged(targetPath, canonicalBuf, { check: Boolean(check) });
+  const status = res === 'unchanged' ? 'ok' : existed ? 'diverged' : 'missing';
+  return { status, targetPath };
 }
 
 async function responseToBuffer(res) {
@@ -140,14 +144,14 @@ async function responseToBuffer(res) {
 // Downloads one release asset. Returns a Buffer, or null for an optional
 // asset that does not exist upstream (HTTP 404). Throws a clear error
 // naming the plugin and the URL on any other failure.
-async function downloadAsset(plugin, asset, { fetchFn, required }) {
+async function downloadAsset(plugin, asset, { fetch, required }) {
   const url = `https://github.com/${plugin.repo}/releases/latest/download/${asset}`;
   const fail = (detail) => new Error(
     `Failed to download plugin ${plugin.id} (${plugin.repo}) asset ${asset} from ${url}: ${detail}`,
   );
   let res;
   try {
-    res = await fetchFn(url);
+    res = await fetch(url);
   } catch (err) {
     throw fail(err && err.message ? err.message : String(err));
   }
@@ -174,18 +178,18 @@ async function downloadAsset(plugin, asset, { fetchFn, required }) {
 // writes the files via a temporary directory inside the plugins folder and
 // renames them into place. Throws (naming plugin and URL) on failure,
 // having written nothing for this plugin.
-async function seedPlugin(plugin, pluginsDir, fetchFn) {
-  if (typeof fetchFn !== 'function') {
+async function seedPlugin(plugin, pluginsDir, fetch) {
+  if (typeof fetch !== 'function') {
     throw new Error(
       `Plugin ${plugin.id} (${plugin.repo}) is missing from this vault and no fetch implementation is available to download it from https://github.com/${plugin.repo}/releases/latest/download/main.js`,
     );
   }
   const files = new Map();
   // Manifest first, so an id mismatch is refused before anything else is fetched.
-  files.set('manifest.json', await downloadAsset(plugin, 'manifest.json', { fetchFn, required: true }));
+  files.set('manifest.json', await downloadAsset(plugin, 'manifest.json', { fetch, required: true }));
   for (const asset of REQUIRED_ASSETS) {
     if (asset === 'manifest.json') continue;
-    files.set(asset, await downloadAsset(plugin, asset, { fetchFn, required: true }));
+    files.set(asset, await downloadAsset(plugin, asset, { fetch, required: true }));
   }
   const manifestUrl = `https://github.com/${plugin.repo}/releases/latest/download/manifest.json`;
   let manifest;
@@ -200,7 +204,7 @@ async function seedPlugin(plugin, pluginsDir, fetchFn) {
     );
   }
   for (const asset of OPTIONAL_ASSETS) {
-    const buf = await downloadAsset(plugin, asset, { fetchFn, required: false });
+    const buf = await downloadAsset(plugin, asset, { fetch, required: false });
     if (buf !== null) files.set(asset, buf);
   }
 
@@ -253,13 +257,43 @@ function toBuffer(value) {
  * `errors` (with status 'fail'); the caller continues with other
  * vaults/plugins and exits non-zero overall.
  */
+// Where the CodeScript Toolkit startup script goes in this vault: the
+// vault's OWN fix-require-modules settings (read after step 3 has seeded
+// them, so a freshly seeded vault resolves its seeded settings) name
+// startupScriptPath, resolved under modulesRoot, both relative to the
+// vault root. Missing/malformed settings, a missing startupScriptPath, or
+// a path that escapes the vault fall back to the seeded default. There is
+// only ever this one destination — never a second copy at the default.
+function startupScriptDest(targetVaultDir) {
+  const fallback = path.join(targetVaultDir, ...STARTUP_SCRIPT_DEST_REL.split('/'));
+  const settingsPath = path.join(targetVaultDir, '.obsidian', 'plugins', CODE_SCRIPT_PLUGIN_ID, 'data.json');
+  const info = fsLib.tryReadJson(settingsPath);
+  const settings = info.parsed && typeof info.parsed === 'object' && !Array.isArray(info.parsed) ? info.parsed : null;
+  if (!settings || typeof settings.startupScriptPath !== 'string' || !settings.startupScriptPath.trim()) {
+    return fallback;
+  }
+  const segments = [];
+  for (const part of [settings.modulesRoot, settings.startupScriptPath]) {
+    if (typeof part !== 'string') continue;
+    for (const seg of part.split(/[\\/]+/)) {
+      if (seg && seg !== '.') segments.push(seg);
+    }
+  }
+  if (segments.length === 0) return fallback;
+  const dest = path.resolve(targetVaultDir, ...segments);
+  return configLib.isPathInside(dest, targetVaultDir) && path.resolve(dest) !== path.resolve(targetVaultDir)
+    ? dest
+    : fallback;
+}
+
 async function deployVaultConfig(targetVaultDir, opts = {}) {
   const check = Boolean(opts.check);
   const plugins = resolvePlugins(opts);
   const pluginIds = plugins.map((p) => p.id);
-  const rulesDataPath = opts.rulesDataPath || opts.canonicalRulesPath || opts.canonicalPath
-    || opts.canonicalDataPath || opts.rulesPath || CANONICAL_RULES_DATA;
-  const fetchFn = resolveFetch(opts);
+  const canonicalPath = typeof opts.canonicalPath === 'string' && opts.canonicalPath
+    ? opts.canonicalPath
+    : CANONICAL_RULES_DATA;
+  const fetch = typeof opts.fetch === 'function' ? opts.fetch : globalThis.fetch;
 
   const obsidianDir = path.join(targetVaultDir, '.obsidian');
   const pluginsDir = path.join(obsidianDir, 'plugins');
@@ -270,12 +304,12 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
   const presentPlugins = [];
 
   const applyFile = (destPath, buf, label) => {
-    const res = ensureBytes(destPath, buf, { check });
+    const res = fsLib.writeTextIfChanged(destPath, buf, { check });
     if (res === 'changed') changes.push(label);
     else if (res === 'drift') drifts.push(label);
   };
   const seedFile = (destPath, buf, label) => {
-    const res = ensureSeedBytes(destPath, buf, { check });
+    const res = seedFileBytes(destPath, buf, { check });
     if (res === 'changed') changes.push(label);
     else if (res === 'drift') drifts.push(label);
   };
@@ -294,7 +328,7 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
       continue;
     }
     try {
-      const assets = await seedPlugin(plugin, pluginsDir, fetchFn);
+      const assets = await seedPlugin(plugin, pluginsDir, fetch);
       seededPlugins.push(plugin.id);
       for (const asset of assets) changes.push(`plugins/${plugin.id}/${asset}`);
     } catch (err) {
@@ -311,28 +345,28 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
 
   // 2. Obsidian Linter data.json is always enforced from the canonical
   //    rules in this repo (the Linter plugin itself is seeded above,
-  //    like every other plugin).
-  if (fs.existsSync(rulesDataPath)) {
-    applyFile(
-      path.join(pluginsDir, LINTER_ID, 'data.json'),
-      fs.readFileSync(rulesDataPath),
-      `plugins/${LINTER_ID}/data.json`,
-    );
+  //    like every other plugin). deployLinterRules is the one owner of
+  //    this write; a missing canonical file throws (fail closed).
+  const rulesRes = deployLinterRules(targetVaultDir, { check, canonicalPath });
+  if (rulesRes.status === 'missing' || rulesRes.status === 'diverged') {
+    (check ? drifts : changes).push(`plugins/${LINTER_ID}/data.json`);
+  } else if (rulesRes.status === 'vault-missing') {
+    drifts.push(`plugins/${LINTER_ID}/data.json`);
   }
 
   // 3. Tracked settings for other plugins: seed only if the vault has no
   //    data.json for that plugin yet; never overwrite.
   const trackedData = listTrackedPluginData(
-    opts.pluginDataDir || opts.pluginSettingsDir || PLUGIN_DATA_DIR,
+    opts.pluginDataDir || PLUGIN_DATA_DIR,
     pluginIds,
   );
-  const injectedData = opts.pluginData || opts.pluginSettings || opts.seededSettings || null;
+  const injectedData = opts.pluginData || null;
   const seedIds = new Set([...trackedData.keys(), ...(injectedData ? Object.keys(injectedData) : [])]);
   for (const id of [...seedIds].sort()) {
     if (id === LINTER_ID || !pluginIds.includes(id)) continue;
     const buf = injectedData && Object.prototype.hasOwnProperty.call(injectedData, id)
       ? toBuffer(injectedData[id])
-      : readBuffer(trackedData.get(id));
+      : readTextBuffer(trackedData.get(id));
     if (!buf) continue;
     seedFile(
       path.join(pluginsDir, id, 'data.json'),
@@ -341,42 +375,48 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
     );
   }
 
-  // 4. CodeScript Toolkit startup script: seed if missing, never overwrite.
+  // 4. CodeScript Toolkit startup script: seed if missing, never overwrite,
+  //    at the one destination the vault's own toolkit settings name (step 3
+  //    above has just seeded those settings when they were missing).
   //    Only when the toolkit plugin is in the configured plugin list.
   if (!opts.skipStartupScript && pluginIds.includes(CODE_SCRIPT_PLUGIN_ID)) {
-    const destStartup = path.join(targetVaultDir, ...STARTUP_SCRIPT_DEST_REL.split('/'));
-    const injected = opts.startupScriptContent ?? opts.startupScript;
-    const buf = injected !== undefined && injected !== null
-      ? toBuffer(injected)
-      : readBuffer(
-        opts.startupScriptSourcePath || opts.startupScriptSource || opts.startupScriptPath || STARTUP_SCRIPT_SOURCE,
-      );
+    const destStartup = startupScriptDest(targetVaultDir);
+    const destRel = configLib.toPosixPath(path.relative(targetVaultDir, destStartup));
+    const sourcePath = opts.startupScriptSourcePath || STARTUP_SCRIPT_SOURCE;
+    const buf = opts.startupScriptContent !== undefined && opts.startupScriptContent !== null
+      ? toBuffer(opts.startupScriptContent)
+      : readTextBuffer(sourcePath);
     if (buf) {
-      seedFile(destStartup, buf, STARTUP_SCRIPT_DEST_REL);
+      seedFile(destStartup, buf, destRel);
     } else if (!fs.existsSync(destStartup)) {
       if (check) {
-        drifts.push(STARTUP_SCRIPT_DEST_REL);
+        drifts.push(destRel);
       } else {
         errors.push({
           plugin: CODE_SCRIPT_PLUGIN_ID,
           id: CODE_SCRIPT_PLUGIN_ID,
           repo: null,
           url: null,
-          message: `CodeScript Toolkit startup script source is missing (${opts.startupScriptSourcePath || STARTUP_SCRIPT_SOURCE}); cannot seed ${STARTUP_SCRIPT_DEST_REL}`,
+          message: `CodeScript Toolkit startup script source is missing (${sourcePath}); cannot seed ${destRel}`,
         });
       }
     }
   }
 
-  // 5. community-plugins.json (idempotent union preserving existing plugins)
+  // 5. community-plugins.json (idempotent union preserving existing plugins).
+  //    A malformed or wrong-shaped existing file throws instead of being
+  //    silently replaced (the user's plugin list is never discarded).
   const communityPath = path.join(obsidianDir, 'community-plugins.json');
   let community = [];
-  const rawCommunity = readBuffer(communityPath);
-  if (rawCommunity) {
-    try {
-      const parsed = JSON.parse(rawCommunity.toString('utf8'));
-      if (Array.isArray(parsed)) community = parsed;
-    } catch { /* replace malformed */ }
+  const communityInfo = fsLib.tryReadJson(communityPath);
+  if (communityInfo.exists) {
+    if (communityInfo.parseError) {
+      throw new Error(`Cannot parse JSON in ${communityPath}: ${communityInfo.parseError}`);
+    }
+    if (!Array.isArray(communityInfo.parsed)) {
+      throw new Error(`Cannot merge ${communityPath}: expected a JSON array of plugin ids`);
+    }
+    community = communityInfo.parsed;
   }
   const mergedCommunity = [...community];
   for (const id of pluginIds) {
@@ -384,24 +424,28 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
   }
   applyFile(
     communityPath,
-    Buffer.from(`${JSON.stringify(mergedCommunity, null, 2)}\n`, 'utf8'),
+    Buffer.from(fsLib.serializeJson(mergedCommunity), 'utf8'),
     'community-plugins.json',
   );
 
-  // 6. app.json (merge B1-safe settings while preserving unrelated keys)
+  // 6. app.json (merge B1-safe settings while preserving unrelated keys).
+  //    Same fail-closed rule as step 5 for malformed/wrong-shaped files.
   const appJsonPath = path.join(obsidianDir, 'app.json');
   let appJson = {};
-  const rawAppJson = readBuffer(appJsonPath);
-  if (rawAppJson) {
-    try {
-      const parsed = JSON.parse(rawAppJson.toString('utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) appJson = parsed;
-    } catch { /* replace malformed */ }
+  const appInfo = fsLib.tryReadJson(appJsonPath);
+  if (appInfo.exists) {
+    if (appInfo.parseError) {
+      throw new Error(`Cannot parse JSON in ${appJsonPath}: ${appInfo.parseError}`);
+    }
+    if (!appInfo.parsed || typeof appInfo.parsed !== 'object' || Array.isArray(appInfo.parsed)) {
+      throw new Error(`Cannot merge ${appJsonPath}: expected a JSON object`);
+    }
+    appJson = appInfo.parsed;
   }
   const mergedAppJson = { ...appJson, ...B1_SAFE_APP_SETTINGS };
   applyFile(
     appJsonPath,
-    Buffer.from(`${JSON.stringify(mergedAppJson, null, 2)}\n`, 'utf8'),
+    Buffer.from(fsLib.serializeJson(mergedAppJson), 'utf8'),
     'app.json',
   );
 
@@ -418,24 +462,16 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
 }
 
 module.exports = {
-  REPO_ROOT,
-  CANONICAL_RULES_DATA,
   PLUGINS_FILE,
-  PLUGINS_CONFIG_FILE: PLUGINS_FILE,
   PLUGIN_DATA_DIR,
-  PLUGINS_DATA_DIR: PLUGIN_DATA_DIR,
-  CODE_SCRIPT_TOOLKIT_DIR,
   STARTUP_SCRIPT_SOURCE,
-  STARTUP_SCRIPT_SOURCE_PATH: STARTUP_SCRIPT_SOURCE,
-  STARTUP_SCRIPT_PATH: STARTUP_SCRIPT_SOURCE,
   STARTUP_SCRIPT_DEST_REL,
-  STARTUP_SCRIPT_REL_PATH: STARTUP_SCRIPT_DEST_REL,
-  CODE_SCRIPT_PLUGIN_ID,
+  LINTER_DATA_REL,
   REQUIRED_COMMUNITY_PLUGINS,
   B1_SAFE_APP_SETTINGS,
   loadPluginsConfig,
-  loadPlugins,
   resolvePlugins,
   seedPlugin,
+  deployLinterRules,
   deployVaultConfig,
 };

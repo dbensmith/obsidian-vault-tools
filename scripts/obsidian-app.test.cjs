@@ -217,3 +217,83 @@ test('openVaultMinimized launches Obsidian minimized before obsidian://open and 
   assert.equal(res.alreadyOpen, false);
   assert.deepEqual(events, ['launch', 'version', 'minimize-eval', 'probe-unopened', 'open-uri', 'minimize-eval']);
 });
+
+test('registeredVaults, openVaultPaths and findRegisteredVault read a fake obsidian.json registry', () => {
+  const obsJson = {
+    vaults: {
+      a: { path: path.join('vaults', 'Notes'), open: true },
+      b: { path: path.join('vaults', 'Work'), open: false },
+      c: {},
+    },
+  };
+  const list = obsApp.registeredVaults(obsJson);
+  assert.equal(list.length, 2);
+  assert.deepEqual(list[0], { id: 'a', path: path.resolve(path.join('vaults', 'Notes')), name: 'Notes', open: true });
+  assert.deepEqual(obsApp.openVaultPaths(obsJson), [path.resolve(path.join('vaults', 'Notes'))]);
+  assert.equal(obsApp.findRegisteredVault(path.join('vaults', 'Work'), obsJson).id, 'b');
+  assert.equal(obsApp.findRegisteredVault(path.join('vaults', 'Nope'), obsJson), null);
+  assert.deepEqual(obsApp.registeredVaults(null), []);
+  assert.deepEqual(obsApp.openVaultPaths({}), []);
+});
+
+test('getObsidianJsonPath honours OBSIDIAN_JSON_PATH and the per-OS app config dir', () => {
+  assert.equal(
+    obsApp.getObsidianJsonPath({ env: { OBSIDIAN_JSON_PATH: '/x/obsidian.json' } }),
+    '/x/obsidian.json',
+  );
+  assert.equal(
+    obsApp.getObsidianJsonPath({ env: {}, platform: 'darwin', homedir: '/home/user' }),
+    path.join('/home/user', 'Library', 'Application Support', 'obsidian', 'obsidian.json'),
+  );
+  assert.equal(
+    obsApp.getObsidianJsonPath({ env: {}, platform: 'linux', homedir: '/home/user' }),
+    path.join('/home/user', '.config', 'obsidian', 'obsidian.json'),
+  );
+});
+
+test('evalInVault builds vault=/eval/code= args and delegates to runCli', () => {
+  const seen = [];
+  const res = obsApp.evalInVault('C:\\Fake\\Obsidian.com', 'Notes', 'app.vault.getName()', {
+    runCli: (cli, args) => {
+      seen.push([cli, args]);
+      return { status: 0, stdout: '=> Notes' };
+    },
+  });
+  assert.deepEqual(seen, [['C:\\Fake\\Obsidian.com', ['vault=Notes', 'eval', 'code=app.vault.getName()']]]);
+  assert.equal(res.status, 0);
+
+  const seenNoVault = [];
+  obsApp.evalInVault('cli', null, '1+1', {
+    runCli: (_cli, args) => {
+      seenNoVault.push(args);
+      return { status: 0 };
+    },
+  });
+  assert.deepEqual(seenNoVault, [['eval', 'code=1+1']]);
+});
+
+test('findObsidianExe falls back to PATH on win32', () => {
+  const exePath = path.win32.join('C:\\Tools', 'Obsidian.exe');
+  const found = obsApp.findObsidianExe({
+    platform: 'win32',
+    env: { PATH: 'C:\\Tools' },
+    existsSync: (p) => p === exePath,
+  });
+  assert.equal(found, exePath);
+});
+
+test('minimizeObsidianWindowsWin32 spawns the shared minimize script', () => {
+  const calls = [];
+  const res = obsApp.minimizeObsidianWindowsWin32({
+    platform: 'win32',
+    spawnSync: (cmd, args) => {
+      calls.push([cmd, args]);
+      return { status: 0, stdout: '2\n' };
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.count, 2);
+  const script = calls[0][1][3];
+  assert.match(script, /\[ObsidianMinimizer\]::MinimizeAll\(\)/);
+  assert.match(script, /ShowWindowAsync\(hWnd,\s*7\)/);
+});

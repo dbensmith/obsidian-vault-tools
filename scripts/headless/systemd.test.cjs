@@ -2,9 +2,9 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 
+const { tmpDir, cleanupDir } = require('../lib/test-helpers.cjs');
 const systemd = require('./systemd.cjs');
 const {
   renderUnits,
@@ -16,10 +16,6 @@ const {
   checkLinger,
   ensureSystemdTimer,
 } = systemd;
-
-function tmpDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
 
 const NODE_WITH_SPACE = '/home/user/.local/share/mise/installs/node/26/bin/node';
 const NODE_IN_SPACED_DIR = '/home/user/my tools/mise/node bin/node';
@@ -136,7 +132,7 @@ describe('systemd unit rendering', () => {
         path.join(home, '.config', 'systemd', 'user'),
       );
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      cleanupDir(home);
     }
   });
 
@@ -147,6 +143,7 @@ describe('systemd unit rendering', () => {
     assert.match(serviceTemplate, /\{\{nodePath\}\}/);
     assert.match(serviceTemplate, /\{\{scriptPath\}\}/);
     assert.match(timerTemplate, /\{\{syncInterval\}\}/);
+    assert.match(timerTemplate, /^Unit=\{\{serviceUnit\}\}$/m);
     assert.match(timerTemplate, /^OnBootSec=2min$/m);
     assert.match(timerTemplate, /^Persistent=true$/m);
     // The tracked config carries the default interval and the sync-safety defaults.
@@ -190,7 +187,7 @@ describe('systemd timer install/check (fake systemctl)', () => {
       assert.ok(!secondRun.some((c) => c.includes('daemon-reload')), 'no reload when nothing changed');
       assert.ok(secondRun.some((c) => c[0] === 'systemctl' && c.includes('enable')), 'timer still ensured enabled');
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      cleanupDir(home);
     }
   });
 
@@ -209,7 +206,7 @@ describe('systemd timer install/check (fake systemctl)', () => {
       assert.equal(direct.enabled, false);
       assert.equal(direct.command, 'sudo loginctl enable-linger alice');
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      cleanupDir(home);
     }
   });
 
@@ -227,7 +224,7 @@ describe('systemd timer install/check (fake systemctl)', () => {
       const checked = ensureSystemdTimer(installOpts(home, fake, { systemdRunning: false, check: true }));
       assert.equal(checked.status, 'skipped', 'check mode skips too, instead of reporting drift');
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      cleanupDir(home);
     }
   });
 
@@ -253,7 +250,7 @@ describe('systemd timer install/check (fake systemctl)', () => {
       assert.match(tampered.driftReasons.join('\n'), /obsidian-vault-tools-sync\.timer differs/);
       assert.ok(!tampered.driftReasons.some((r) => /not enabled/.test(r)), 'timer is enabled after install');
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      cleanupDir(home);
     }
   });
 
@@ -269,7 +266,7 @@ describe('systemd timer install/check (fake systemctl)', () => {
       );
       assert.match(fs.readFileSync(timerFile, 'utf8'), /^OnUnitActiveSec=10min$/m);
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      cleanupDir(home);
     }
   });
 });
@@ -323,7 +320,7 @@ describe('setup-machine headless timer integration', () => {
       assert.equal(checked.status, 'drift');
       assert.equal(checked.linger.enabled, false);
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      cleanupDir(home);
     }
   });
 
@@ -399,7 +396,7 @@ describe('setup-machine headless timer integration', () => {
       assert.ok(fs.existsSync(path.join(unitsDir(), 'obsidian-vault-tools-sync.service')));
       assert.ok(fake.calls.some((c) => c[0] === 'systemctl' && c.includes('enable')));
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      cleanupDir(home);
     }
   });
 });

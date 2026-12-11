@@ -3,9 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 
+const { tmpDir, cleanupDir } = require('../lib/test-helpers.cjs');
 const {
   REQUIRED_COMMUNITY_PLUGINS,
   B1_SAFE_APP_SETTINGS,
@@ -14,6 +14,7 @@ const {
   STARTUP_SCRIPT_DEST_REL,
   STARTUP_SCRIPT_SOURCE,
   loadPluginsConfig,
+  deployLinterRules,
   deployVaultConfig,
 } = require('./deploy.cjs');
 
@@ -51,7 +52,7 @@ function makeFakeFetch(opts = {}) {
   const throwFor = new Set(opts.throwFor || []);
   const noStylesFor = new Set(opts.noStylesFor || []);
   const calls = [];
-  const fetchFn = async (url) => {
+  const fakeFetch = async (url) => {
     calls.push(String(url));
     const m = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/releases\/latest\/download\/(.+)$/.exec(String(url));
     assert.ok(m, `unexpected fetch URL: ${url}`);
@@ -71,13 +72,13 @@ function makeFakeFetch(opts = {}) {
     if (asset === 'styles.css') return fakeResponse(200, `/* fake ${plugin.id} styles.css */\n`);
     return fakeResponse(404, 'not found');
   };
-  fetchFn.calls = calls;
-  return fetchFn;
+  fakeFetch.calls = calls;
+  return fakeFetch;
 }
 
 function tmpVault(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-vault-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('deploy-vault-');
+  t.after(() => cleanupDir(dir));
   return dir;
 }
 
@@ -93,10 +94,10 @@ test('config/plugins.json is the single source of truth for plugins', () => {
 
 test('check mode reports missing plugins and seeded settings as drift, downloads nothing, writes nothing', async (t) => {
   const vault = tmpVault(t);
-  const fetchFn = makeFakeFetch();
-  const res = await deployVaultConfig(vault, { check: true, fetch: fetchFn });
+  const fakeFetch = makeFakeFetch();
+  const res = await deployVaultConfig(vault, { check: true, fetch: fakeFetch });
   assert.equal(res.status, 'drift');
-  assert.deepEqual(fetchFn.calls, [], 'check mode must never fetch');
+  assert.deepEqual(fakeFetch.calls, [], 'check mode must never fetch');
   for (const { id } of EXPECTED_PLUGINS) {
     assert.ok(res.drifts.includes(`plugins/${id}/manifest.json`), `missing plugin drift for ${id}: ${res.drifts.join(', ')}`);
   }
@@ -116,8 +117,8 @@ test('apply mode seeds missing plugins from the latest upstream release and is i
   fs.writeFileSync(path.join(obsDir, 'app.json'), '{"readableLineLength":false}\n', 'utf8');
   fs.writeFileSync(path.join(obsDir, 'community-plugins.json'), '["custom-other"]\n', 'utf8');
 
-  const fetchFn = makeFakeFetch({ noStylesFor: ['notebook-navigator'] });
-  const res = await deployVaultConfig(vault, { fetch: fetchFn });
+  const fakeFetch = makeFakeFetch({ noStylesFor: ['notebook-navigator'] });
+  const res = await deployVaultConfig(vault, { fetch: fakeFetch });
   assert.equal(res.status, 'changed', JSON.stringify(res.errors));
   assert.deepEqual(res.errors, []);
   assert.deepEqual([...res.seededPlugins].sort(), EXPECTED_PLUGINS.map((p) => p.id).sort());
@@ -127,8 +128,8 @@ test('apply mode seeds missing plugins from the latest upstream release and is i
     const manifest = JSON.parse(fs.readFileSync(pluginFile(vault, id, 'manifest.json'), 'utf8'));
     assert.equal(manifest.id, id);
     assert.equal(fs.readFileSync(pluginFile(vault, id, 'main.js'), 'utf8'), `// fake ${id} main.js\n`);
-    assert.ok(fetchFn.calls.includes(`https://github.com/${repo}/releases/latest/download/main.js`));
-    assert.ok(fetchFn.calls.includes(`https://github.com/${repo}/releases/latest/download/manifest.json`));
+    assert.ok(fakeFetch.calls.includes(`https://github.com/${repo}/releases/latest/download/main.js`));
+    assert.ok(fakeFetch.calls.includes(`https://github.com/${repo}/releases/latest/download/manifest.json`));
     if (id === 'notebook-navigator') {
       assert.equal(fs.existsSync(pluginFile(vault, id, 'styles.css')), false, 'a 404 styles.css is skipped');
     } else {
@@ -193,13 +194,13 @@ test('an installed plugin is never touched, whatever its version', async (t) => 
   fs.writeFileSync(path.join(nnDir, 'manifest.json'), oldManifest, 'utf8');
   fs.writeFileSync(path.join(nnDir, 'main.js'), '// my newer installed main.js\n', 'utf8');
 
-  const fetchFn = makeFakeFetch();
-  const res = await deployVaultConfig(vault, { fetch: fetchFn });
+  const fakeFetch = makeFakeFetch();
+  const res = await deployVaultConfig(vault, { fetch: fakeFetch });
   assert.equal(res.status, 'changed', JSON.stringify(res.errors));
   assert.ok(res.presentPlugins.includes('notebook-navigator'));
   assert.equal(fs.readFileSync(path.join(nnDir, 'manifest.json'), 'utf8'), oldManifest);
   assert.equal(fs.readFileSync(path.join(nnDir, 'main.js'), 'utf8'), '// my newer installed main.js\n');
-  assert.equal(fetchFn.calls.some((u) => u.includes('johansan/notebook-navigator')), false, 'present plugins are not downloaded');
+  assert.equal(fakeFetch.calls.some((u) => u.includes('johansan/notebook-navigator')), false, 'present plugins are not downloaded');
 
   // Check mode afterwards: the old version is not drift.
   const checked = await deployVaultConfig(vault, { check: true, fetch: makeFakeFetch() });
@@ -245,8 +246,8 @@ test('Linter data.json is always enforced, including in check mode', async (t) =
 
 test('a download failure names the plugin and URL, seeds the rest, and reports fail', async (t) => {
   const vault = tmpVault(t);
-  const fetchFn = makeFakeFetch({ failPlugin: 'notebook-navigator' });
-  const res = await deployVaultConfig(vault, { fetch: fetchFn });
+  const fakeFetch = makeFakeFetch({ failPlugin: 'notebook-navigator' });
+  const res = await deployVaultConfig(vault, { fetch: fakeFetch });
   assert.equal(res.status, 'fail');
   assert.equal(res.errors.length, 1);
   assert.equal(res.errors[0].plugin, 'notebook-navigator');
@@ -272,8 +273,8 @@ test('a thrown fetch error is reported the same way', async (t) => {
 
 test('a downloaded manifest with the wrong id is refused and nothing is installed for that plugin', async (t) => {
   const vault = tmpVault(t);
-  const fetchFn = makeFakeFetch({ manifestIdFor: { 'advanced-rename-and-delete-handler': 'somebody-else' } });
-  const res = await deployVaultConfig(vault, { fetch: fetchFn });
+  const fakeFetch = makeFakeFetch({ manifestIdFor: { 'advanced-rename-and-delete-handler': 'somebody-else' } });
+  const res = await deployVaultConfig(vault, { fetch: fakeFetch });
   assert.equal(res.status, 'fail');
   assert.equal(res.errors[0].plugin, 'advanced-rename-and-delete-handler');
   assert.match(res.errors[0].message, /somebody-else/);
@@ -284,8 +285,8 @@ test('a downloaded manifest with the wrong id is refused and nothing is installe
 
 test('a missing required asset (main.js 404) installs nothing for that plugin', async (t) => {
   const vault = tmpVault(t);
-  const fetchFn = makeFakeFetch({ failPlugin: 'fix-require-modules', failAssets: ['main.js'], failStatus: 404 });
-  const res = await deployVaultConfig(vault, { fetch: fetchFn });
+  const fakeFetch = makeFakeFetch({ failPlugin: 'fix-require-modules', failAssets: ['main.js'], failStatus: 404 });
+  const res = await deployVaultConfig(vault, { fetch: fakeFetch });
   assert.equal(res.status, 'fail');
   assert.equal(res.errors[0].plugin, 'fix-require-modules');
   assert.match(res.errors[0].message, /main\.js/);
@@ -300,4 +301,86 @@ test('every vault is treated the same (no special vault is refused or skipped)',
   const res = await deployVaultConfig(nested, { fetch: makeFakeFetch() });
   assert.equal(res.status, 'changed', JSON.stringify(res.errors));
   assert.equal(fs.existsSync(pluginFile(nested, 'obsidian-linter', 'data.json')), true);
+});
+
+test('deployLinterRules reports missing, ok, diverged and vault-missing, and throws on a missing canonical file', async (t) => {
+  const vault = tmpVault(t);
+  assert.equal(deployLinterRules(path.join(vault, 'Ghost')).status, 'vault-missing');
+
+  const missing = deployLinterRules(vault);
+  assert.equal(missing.status, 'missing');
+  assert.equal(fs.readFileSync(missing.targetPath, 'utf8'), fs.readFileSync(CANONICAL_RULES, 'utf8'));
+
+  assert.equal(deployLinterRules(vault).status, 'ok');
+
+  fs.writeFileSync(missing.targetPath, '{"stale":true}\n', 'utf8');
+  assert.equal(deployLinterRules(vault, { check: true }).status, 'diverged');
+  assert.equal(fs.readFileSync(missing.targetPath, 'utf8'), '{"stale":true}\n', 'check mode writes nothing');
+  assert.equal(deployLinterRules(vault).status, 'diverged');
+  assert.equal(fs.readFileSync(missing.targetPath, 'utf8'), fs.readFileSync(CANONICAL_RULES, 'utf8'));
+
+  assert.throws(
+    () => deployLinterRules(vault, { canonicalPath: path.join(vault, 'absent.json') }),
+    /Canonical Linter data\.json missing/,
+  );
+});
+
+test('a missing canonical rules file fails deploy instead of silently keeping a stale vault copy', async (t) => {
+  const vault = tmpVault(t);
+  await assert.rejects(
+    () => deployVaultConfig(vault, { fetch: makeFakeFetch(), canonicalPath: path.join(vault, 'absent.json') }),
+    /Canonical Linter data\.json missing/,
+  );
+});
+
+test('a malformed app.json fails instead of being replaced', async (t) => {
+  const vault = tmpVault(t);
+  const obsDir = path.join(vault, '.obsidian');
+  fs.mkdirSync(obsDir, { recursive: true });
+  fs.writeFileSync(path.join(obsDir, 'app.json'), '{not json\n', 'utf8');
+  await assert.rejects(
+    () => deployVaultConfig(vault, { fetch: makeFakeFetch() }),
+    /Cannot parse JSON in .*app\.json/,
+  );
+  assert.equal(fs.readFileSync(path.join(obsDir, 'app.json'), 'utf8'), '{not json\n', 'the malformed file is left untouched');
+});
+
+test('a malformed community-plugins.json fails instead of being replaced', async (t) => {
+  const vault = tmpVault(t);
+  const obsDir = path.join(vault, '.obsidian');
+  fs.mkdirSync(obsDir, { recursive: true });
+  fs.writeFileSync(path.join(obsDir, 'community-plugins.json'), '{not json\n', 'utf8');
+  await assert.rejects(
+    () => deployVaultConfig(vault, { fetch: makeFakeFetch() }),
+    /Cannot parse JSON in .*community-plugins\.json/,
+  );
+  assert.equal(fs.readFileSync(path.join(obsDir, 'community-plugins.json'), 'utf8'), '{not json\n', 'the malformed file is left untouched');
+});
+
+test('startup script seeds at the vault own startupScriptPath under modulesRoot, never also at the default', async (t) => {
+  const vault = tmpVault(t);
+  const toolkitDir = path.join(vault, '.obsidian', 'plugins', 'fix-require-modules');
+  fs.mkdirSync(toolkitDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(toolkitDir, 'data.json'),
+    `${JSON.stringify({ startupScriptPath: 'boot/update.js', modulesRoot: 'my-scripts' }, null, 2)}\n`,
+    'utf8',
+  );
+
+  const checked = await deployVaultConfig(vault, { check: true, fetch: makeFakeFetch() });
+  assert.ok(checked.drifts.includes('my-scripts/boot/update.js'), `custom startup dest drift: ${checked.drifts.join(', ')}`);
+  assert.ok(!checked.drifts.includes(STARTUP_SCRIPT_DEST_REL), 'the default dest must not be seeded as a second copy');
+
+  const res = await deployVaultConfig(vault, { fetch: makeFakeFetch() });
+  assert.equal(res.status, 'changed', JSON.stringify(res.errors));
+  assert.ok(res.changes.includes('my-scripts/boot/update.js'), `changes: ${res.changes.join(', ')}`);
+  assert.equal(
+    fs.readFileSync(path.join(vault, 'my-scripts', 'boot', 'update.js'), 'utf8'),
+    fs.readFileSync(STARTUP_SCRIPT_SOURCE, 'utf8'),
+  );
+  assert.equal(
+    fs.existsSync(path.join(vault, ...STARTUP_SCRIPT_DEST_REL.split('/'))),
+    false,
+    'no second copy at the seeded default destination',
+  );
 });

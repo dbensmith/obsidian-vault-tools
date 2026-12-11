@@ -4,9 +4,9 @@
 // Templates live in systemd/ at the repo root, with {{placeholders}} that
 // are substituted when `mise run setup` (headless role) installs them into
 // ~/.config/systemd/user/. The node binary is resolved exactly as for the
-// agent hooks (scripts/hooks/writers.cjs: mise's stable install path, then
-// `mise which node`, then the running node), so the unit does not depend on
-// a login shell or a hard-coded install path.
+// agent hooks (scripts/lib/process.cjs resolveNode: mise's stable install
+// path, then `mise which node`, then the running node), so the unit does
+// not depend on a login shell or a hard-coded install path.
 //
 // Everything external is injectable for tests: home dir, systemd user dir,
 // node/script paths, the systemctl/loginctl runner (`run`), whether systemd
@@ -15,9 +15,13 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
 
-const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const configLib = require('../lib/config.cjs');
+const fsLib = require('../lib/fs.cjs');
+const processLib = require('../lib/process.cjs');
+const cliLib = require('../lib/cli.cjs');
+
+const REPO_ROOT = configLib.REPO_ROOT;
 const SYSTEMD_TEMPLATE_DIR = path.join(REPO_ROOT, 'systemd');
 const SERVICE_UNIT = 'obsidian-vault-tools-sync.service';
 const TIMER_UNIT = 'obsidian-vault-tools-sync.timer';
@@ -25,44 +29,20 @@ const DEFAULT_SYNC_INTERVAL = '3min';
 // Canonical probe for "systemd is the init system" on Linux/WSL.
 const DEFAULT_SYSTEMD_SYSTEM_DIR = '/run/systemd/system';
 
-function homeDirOf(opts = {}) {
-  const h = opts.homedir !== undefined ? opts.homedir
-    : (opts.homeDir !== undefined ? opts.homeDir
-      : (opts.home !== undefined ? opts.home : os.homedir()));
-  return typeof h === 'function' ? h() : h;
-}
-
 function envOf(opts = {}) {
   return opts.env || process.env;
 }
 
-function normalizeRunResult(raw) {
-  if (raw === null || raw === undefined) return { status: 0, out: '' };
-  if (typeof raw === 'number') return { status: raw, out: '' };
-  if (typeof raw === 'string') return { status: 0, out: raw };
-  const status = raw.status ?? raw.exitCode ?? raw.code ?? (raw.error ? -1 : 0);
-  const out = raw.out !== undefined && raw.out !== null && String(raw.out) !== ''
-    ? String(raw.out)
-    : `${raw.stdout || ''}${raw.stderr || ''}`;
-  return { status, out: out.trim() };
-}
-
 function defaultRun(cmd, args) {
-  const r = spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true, timeout: 60000 });
-  if (r.error) return { status: -1, out: String(r.error.message || r.error) };
-  return { status: r.status ?? -1, out: `${r.stdout || ''}${r.stderr || ''}`.trim() };
-}
-
-function getRunner(opts = {}) {
-  return opts.run || opts.runCommand || opts.runner || defaultRun;
+  return processLib.runSync(cmd, args, { encoding: 'utf8', timeout: 60000 });
 }
 
 function runCmd(opts, cmd, args) {
-  const runner = getRunner(opts);
+  const runner = opts.run || defaultRun;
   try {
-    return normalizeRunResult(runner(cmd, args, {}));
+    return processLib.normalizeRunResult(runner(cmd, args, {}));
   } catch (err) {
-    return { status: -1, out: err && err.message ? err.message : String(err) };
+    return { status: -1, out: cliLib.errorText(err) };
   }
 }
 
@@ -72,16 +52,7 @@ function runCmd(opts, cmd, args) {
 function resolveSyncInterval(cfg = {}, opts = {}) {
   let candidate;
   if (typeof cfg === 'string') candidate = cfg;
-  else if (cfg && typeof cfg === 'object') {
-    candidate = opts.syncInterval ?? opts.interval
-      ?? cfg.headless?.syncInterval
-      ?? cfg.syncInterval
-      ?? cfg.headlessSyncInterval
-      ?? opts.cfg?.headless?.syncInterval
-      ?? opts.config?.headless?.syncInterval;
-  } else {
-    candidate = opts.syncInterval ?? opts.interval;
-  }
+  else candidate = opts.syncInterval ?? cfg?.headless?.syncInterval;
   if (candidate === null || candidate === undefined || String(candidate).trim() === '') {
     return DEFAULT_SYNC_INTERVAL;
   }
@@ -131,19 +102,13 @@ function substitutePlaceholders(template, values, label) {
 
 function readTemplate(name, opts, overrideKey) {
   if (typeof opts[overrideKey] === 'string') return opts[overrideKey];
-  const dir = opts.templateDir || opts.templatesDir || SYSTEMD_TEMPLATE_DIR;
+  const dir = opts.templateDir || SYSTEMD_TEMPLATE_DIR;
   const file = path.join(dir, name);
   try {
     return fs.readFileSync(file, 'utf8');
   } catch (err) {
-    throw new Error(`cannot read systemd template ${file}: ${err && err.message ? err.message : String(err)}`);
+    throw new Error(`cannot read systemd template ${file}: ${cliLib.errorText(err)}`);
   }
-}
-
-function resolveNodePathForUnit(opts = {}) {
-  if (opts.nodePath) return opts.nodePath;
-  const writers = require('../hooks/writers.cjs');
-  return writers.resolveNodePath(opts);
 }
 
 function requireAbsolute(value, label) {
@@ -154,8 +119,20 @@ function requireAbsolute(value, label) {
 }
 
 function resolvedUnitPaths(opts = {}) {
+  const nodePath = opts.nodePath || processLib.resolveNode({
+    homedir: opts.homedir,
+    env: opts.env,
+    spawnSync: opts.spawnSync,
+    existsSync: opts.existsSync,
+    misePath: opts.misePath,
+    miseWhereNode: opts.miseWhereNode,
+    miseWhichNode: opts.miseWhichNode,
+    nodeVersion: opts.nodeVersion,
+    execPath: opts.execPath,
+    platform: opts.platform,
+  });
   return {
-    nodePath: requireAbsolute(opts.nodePath || resolveNodePathForUnit(opts), 'nodePath'),
+    nodePath: requireAbsolute(nodePath, 'nodePath'),
     scriptPath: requireAbsolute(
       opts.scriptPath || path.join(REPO_ROOT, 'scripts', 'headless', 'lint-then-sync.cjs'),
       'scriptPath',
@@ -181,17 +158,17 @@ function renderServiceUnit(opts = {}) {
 }
 
 function renderTimerUnit(opts = {}) {
-  const cfg = opts.cfg || opts.config || {};
+  const cfg = opts.cfg || {};
   const syncInterval = resolveSyncInterval(cfg, opts);
   return substitutePlaceholders(
     readTemplate(TIMER_UNIT, opts, 'timerTemplate'),
-    { syncInterval },
+    { syncInterval, serviceUnit: SERVICE_UNIT },
     TIMER_UNIT,
   );
 }
 
 function renderUnits(opts = {}) {
-  const cfg = opts.cfg || opts.config || {};
+  const cfg = opts.cfg || {};
   const syncInterval = resolveSyncInterval(cfg, opts);
   const paths = resolvedUnitPaths(opts);
   const serviceContent = renderServiceUnit({ ...opts, ...paths });
@@ -210,21 +187,16 @@ function renderUnits(opts = {}) {
 // ---------------------------------------------------------------------------
 function systemdUserDir(opts = {}) {
   if (opts.systemdUserDir) return opts.systemdUserDir;
-  if (opts.systemdDir) return opts.systemdDir;
-  if (opts.unitsDir) return opts.unitsDir;
   const env = envOf(opts);
-  const configHome = opts.xdgConfigHome || opts.configHome
-    || (typeof env.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim()
-      ? env.XDG_CONFIG_HOME.trim()
-      : path.join(homeDirOf(opts), '.config'));
+  const configHome = (typeof env.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim())
+    ? env.XDG_CONFIG_HOME.trim()
+    : path.join(configLib.homeDirOf({ homedir: opts.homedir }), '.config');
   return path.join(configHome, 'systemd', 'user');
 }
-const systemdUserDirFor = systemdUserDir;
 
 function isSystemdRunning(opts = {}) {
   if (typeof opts.systemdRunning === 'boolean') return opts.systemdRunning;
-  if (typeof opts.isSystemdRunning === 'function') return Boolean(opts.isSystemdRunning(opts));
-  if (typeof opts.checkSystemdRunning === 'function') return Boolean(opts.checkSystemdRunning(opts));
+  if (typeof opts.systemdRunning === 'function') return Boolean(opts.systemdRunning(opts));
   try {
     return fs.existsSync(opts.systemdSystemDir || DEFAULT_SYSTEMD_SYSTEM_DIR);
   } catch {
@@ -234,7 +206,7 @@ function isSystemdRunning(opts = {}) {
 
 function lingerUser(opts = {}) {
   const env = envOf(opts);
-  const fromEnv = opts.user || opts.username || env.USER || env.USERNAME;
+  const fromEnv = opts.user || env.USER || env.USERNAME;
   if (fromEnv) return String(fromEnv);
   try {
     const info = os.userInfo();
@@ -257,14 +229,6 @@ function checkLinger(opts = {}) {
   const user = lingerUser(opts);
   const command = lingerCommandFor(user);
   if (typeof opts.linger === 'boolean') return { enabled: opts.linger, user, command, checked: false };
-  if (typeof opts.lingerEnabled === 'boolean') return { enabled: opts.lingerEnabled, user, command, checked: false };
-  if (typeof opts.checkLinger === 'function') {
-    try {
-      const r = opts.checkLinger(opts);
-      const enabled = typeof r === 'boolean' ? r : Boolean(r && (r.enabled ?? r.linger));
-      return { enabled, user: (r && r.user) || user, command, checked: true };
-    } catch { /* fall through to loginctl */ }
-  }
   const r = runCmd(opts, 'loginctl', ['show-user', user, '-p', 'Linger']);
   const out = String(r.out || '');
   let enabled = false;
@@ -279,7 +243,7 @@ function checkLinger(opts = {}) {
 // Install / check
 // ---------------------------------------------------------------------------
 function ensureSystemdTimer(opts = {}) {
-  const checkOnly = Boolean(opts.check ?? opts.checkOnly);
+  const check = Boolean(opts.check);
   const commands = [];
   const record = (cmd, args) => {
     const r = runCmd(opts, cmd, args);
@@ -290,7 +254,7 @@ function ensureSystemdTimer(opts = {}) {
   if (!isSystemdRunning(opts)) {
     return {
       status: 'skipped',
-      checkOnly,
+      check,
       systemdRunning: false,
       reason: 'systemd is not running; skipping headless sync timer '
         + '(on WSL, enable systemd with [boot] systemd=true in /etc/wsl.conf, then re-run setup)',
@@ -309,9 +273,9 @@ function ensureSystemdTimer(opts = {}) {
   } catch (err) {
     return {
       status: 'fail',
-      checkOnly,
+      check,
       systemdRunning: true,
-      reasons: [err && err.message ? err.message : String(err)],
+      reasons: [cliLib.errorText(err)],
       driftReasons: [],
       files: [],
       changedFiles: [],
@@ -330,13 +294,12 @@ function ensureSystemdTimer(opts = {}) {
   for (const name of [SERVICE_UNIT, TIMER_UNIT]) {
     const file = path.join(dir, name);
     const desired = rendered.units[name];
-    let existing = null;
-    try { existing = fs.readFileSync(file, 'utf8'); } catch { existing = null; }
+    const existing = fsLib.readText(file);
     if (existing === desired) {
       files.push({ name, path: file, status: 'ok', changed: false });
       continue;
     }
-    if (checkOnly) {
+    if (check) {
       const kind = existing === null ? 'missing' : 'different';
       files.push({ name, path: file, status: kind, changed: false });
       driftReasons.push(existing === null
@@ -345,10 +308,9 @@ function ensureSystemdTimer(opts = {}) {
       continue;
     }
     try {
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(file, desired, 'utf8');
+      fsLib.writeAtomic(file, desired);
     } catch (err) {
-      failures.push(`could not write ${file}: ${err && err.message ? err.message : String(err)}`);
+      failures.push(`could not write ${file}: ${cliLib.errorText(err)}`);
       files.push({ name, path: file, status: 'fail', changed: false });
       continue;
     }
@@ -360,7 +322,7 @@ function ensureSystemdTimer(opts = {}) {
     driftReasons.push(`linger is off — run: ${linger.command}`);
   }
 
-  if (checkOnly) {
+  if (check) {
     const enabledRes = record('systemctl', ['--user', 'is-enabled', TIMER_UNIT]);
     if (!(enabledRes.status === 0 && enabledRes.out.split(/\s+/).includes('enabled'))) {
       driftReasons.push(`timer is not enabled (systemctl --user is-enabled ${TIMER_UNIT}: ${enabledRes.out || `exit ${enabledRes.status}`})`);
@@ -371,7 +333,7 @@ function ensureSystemdTimer(opts = {}) {
     }
     return {
       status: driftReasons.length ? 'drift' : 'ok',
-      checkOnly,
+      check,
       systemdRunning: true,
       syncInterval: rendered.syncInterval,
       nodePath: rendered.nodePath,
@@ -399,7 +361,7 @@ function ensureSystemdTimer(opts = {}) {
   if (linger.enabled === false) reasons.push(`linger is off — run: ${linger.command}`);
   return {
     status: failures.length ? 'fail' : (changedFiles.length ? 'changed' : 'ok'),
-    checkOnly,
+    check,
     systemdRunning: true,
     syncInterval: rendered.syncInterval,
     nodePath: rendered.nodePath,
@@ -414,42 +376,21 @@ function ensureSystemdTimer(opts = {}) {
   };
 }
 
-const installSystemdTimer = ensureSystemdTimer;
-const installSystemdUnits = ensureSystemdTimer;
-const installHeadlessTimer = ensureSystemdTimer;
-function checkSystemdTimer(opts = {}) {
-  return ensureSystemdTimer({ ...opts, check: true, checkOnly: true });
-}
-const checkSystemdUnits = checkSystemdTimer;
-
 module.exports = {
-  REPO_ROOT,
   SYSTEMD_TEMPLATE_DIR,
-  SYSTEMD_DIR: SYSTEMD_TEMPLATE_DIR,
   SERVICE_UNIT,
   TIMER_UNIT,
-  SERVICE_NAME: SERVICE_UNIT,
-  TIMER_NAME: TIMER_UNIT,
   DEFAULT_SYNC_INTERVAL,
-  homeDirOf,
   resolveSyncInterval,
-  getSyncInterval: resolveSyncInterval,
   quoteSystemdArg,
-  quoteSystemdPath: quoteSystemdArg,
   substitutePlaceholders,
   renderUnits,
   renderServiceUnit,
   renderTimerUnit,
   systemdUserDir,
-  systemdUserDirFor,
   isSystemdRunning,
   lingerUser,
   lingerCommandFor,
   checkLinger,
   ensureSystemdTimer,
-  installSystemdTimer,
-  installSystemdUnits,
-  installHeadlessTimer,
-  checkSystemdTimer,
-  checkSystemdUnits,
 };

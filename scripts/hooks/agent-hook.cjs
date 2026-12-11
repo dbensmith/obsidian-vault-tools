@@ -23,21 +23,25 @@
 //   - opencode: exit code only; the generated plugin ignores failures.
 // A broken hook must never break an agent turn: unexpected errors are
 // printed to stderr and exit 0.
-
-const fs = require('node:fs');
+//
+// Payload normalisation lives in scripts/lib/hook-payload.cjs, harness and
+// event names in scripts/lib/harnesses.cjs, hook vault paths in
+// scripts/lib/config.cjs (loadHookVaultPaths), and stdin/error text in
+// scripts/lib/cli.cjs. This file is only the entrypoint + fast-path routing.
 const path = require('node:path');
 
-const HARNESS_ALIASES = { antigravity: 'agy', gemini: 'agy' };
+const configLib = require('../lib/config.cjs');
+const harnessLib = require('../lib/harnesses.cjs');
+const hookPayloadLib = require('../lib/hook-payload.cjs');
+const cliLib = require('../lib/cli.cjs');
+const { normalizePayload } = hookPayloadLib;
+const { findVaultForPath } = configLib;
 
-function normalizeHarness(harness) {
-  const h = String(harness || 'claude').trim().toLowerCase();
-  return HARNESS_ALIASES[h] || h;
-}
-
-function normalizeEventName(event) {
-  const e = String(event || 'post-edit').trim().toLowerCase();
-  if (e === 'stop') return 'stop';
-  return 'post-edit';
+// Missing harness defaults to claude BEFORE the throwing lib normaliser
+// runs (lib/harnesses.cjs contract); an unknown name then throws.
+function canonicalHarness(harness) {
+  if (harness === null || harness === undefined || String(harness).trim() === '') return 'claude';
+  return harnessLib.normalizeHarness(harness);
 }
 
 function parseArgs(argv = process.argv.slice(2)) {
@@ -51,137 +55,7 @@ function parseArgs(argv = process.argv.slice(2)) {
     else if (a === '--event' && args[i + 1] !== undefined) event = String(args[++i]);
     else if (a.startsWith('--event=')) event = a.slice('--event='.length);
   }
-  return { harness: normalizeHarness(harness), event: normalizeEventName(event) };
-}
-
-function asObject(v) {
-  if (typeof v === 'string') {
-    try { const parsed = JSON.parse(v); return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}; }
-    catch { return {}; }
-  }
-  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
-}
-
-function firstString(...values) {
-  for (const v of values) {
-    if (typeof v === 'string' && v.trim() !== '') return v;
-    if (typeof v === 'number' && Number.isFinite(v)) return String(v);
-  }
-  return '';
-}
-
-// ---------------------------------------------------------------------------
-// Payload normalisation: every harness -> { filePaths: string[], cwd: string }
-// ---------------------------------------------------------------------------
-function cwdFrom(obj) {
-  const o = asObject(obj);
-  const direct = firstString(o.cwd, o.currentWorkingDirectory, o.current_working_directory);
-  if (direct) return direct;
-  const lists = [o.workspacePaths, o.workspace_paths, o.workspacePath, o.workspace_path];
-  for (const list of lists) {
-    if (Array.isArray(list) && list.length) {
-      const first = firstString(list[0]);
-      if (first) return first;
-    } else {
-      const single = firstString(list);
-      if (single) return single;
-    }
-  }
-  return '';
-}
-
-function normalizePayload(payload, harnessOrOpts, eventMaybe) {
-  let harness = 'claude';
-  let event = 'post-edit';
-  if (typeof harnessOrOpts === 'string') {
-    harness = harnessOrOpts;
-    if (typeof eventMaybe === 'string') event = eventMaybe;
-  } else if (harnessOrOpts && typeof harnessOrOpts === 'object') {
-    harness = harnessOrOpts.harness || harness;
-    event = harnessOrOpts.event || event;
-  }
-  harness = normalizeHarness(harness);
-  event = normalizeEventName(event);
-
-  const p = asObject(payload);
-  const filePaths = [];
-  const addPath = (v) => {
-    const s = firstString(v);
-    if (s && !filePaths.includes(s)) filePaths.push(s);
-  };
-  let cwd = '';
-
-  if (harness === 'opencode') {
-    // The generated OpenCode plugin passes { filePaths, cwd } directly.
-    const directPaths = Array.isArray(p.filePaths) ? p.filePaths : (p.filePaths ? [p.filePaths] : []);
-    for (const v of directPaths) addPath(v);
-    addPath(p.filePath);
-    addPath(p.path);
-    cwd = cwdFrom(p);
-  } else if (harness === 'agy') {
-    if (event !== 'stop') {
-      const toolCall = asObject(p.toolCall || p.tool_call || {});
-      const err = p.error !== undefined ? p.error : toolCall.error;
-      const hasError = typeof err === 'string' ? err.trim() !== '' : Boolean(err);
-      const rawName = firstString(toolCall.name, toolCall.toolName, toolCall.tool_name, p.toolName, p.tool_name, p.name);
-      const baseName = rawName.toLowerCase().split(/[\s.:]+/).filter(Boolean).pop() || '';
-      const eligible = !baseName || ['write_file', 'edit_file', 'write', 'edit'].includes(baseName);
-      const args = asObject(toolCall.args || toolCall.arguments || p.args || p.arguments || {});
-      if (!hasError && eligible) {
-        addPath(firstString(
-          args.Path, args.path, args.filePath, args.file_path, args.file, args.target_file, args.targetFile,
-          toolCall.Path, toolCall.path, toolCall.filePath, toolCall.file_path
-        ));
-      }
-    }
-    cwd = cwdFrom(p) || cwdFrom(p.toolCall || p.tool_call || {});
-  } else {
-    // Claude Code (and a defensive generic fallback for unknown harnesses).
-    if (event !== 'stop') {
-      const ti = asObject(p.tool_input || p.toolInput || {});
-      addPath(firstString(ti.file_path, ti.filePath, ti.path, ti.Path, p.file_path));
-      if (filePaths.length === 0) {
-        // Generic fallbacks: agy-shaped and direct OpenCode-shaped payloads.
-        const toolCall = asObject(p.toolCall || p.tool_call || {});
-        const args = asObject(toolCall.args || toolCall.arguments || {});
-        addPath(firstString(args.Path, args.path, args.filePath, args.file_path, toolCall.Path, toolCall.path));
-        const directPaths = Array.isArray(p.filePaths) ? p.filePaths : (p.filePaths ? [p.filePaths] : []);
-        for (const v of directPaths) addPath(v);
-      }
-    }
-    cwd = cwdFrom(p);
-  }
-
-  if (event === 'stop') return { filePaths: [], cwd };
-  return { filePaths, cwd };
-}
-const normalizeHookPayload = normalizePayload;
-
-// ---------------------------------------------------------------------------
-// Vault paths come from scripts/lib/config.cjs, which needs only node
-// builtins, so the fast path stays cheap. Scratch/test vaults can be added
-// through OBSIDIAN_VAULT and OBSIDIAN_LINT_EXTRA_VAULTS.
-// ---------------------------------------------------------------------------
-const configLib = require('../lib/config.cjs');
-const { findVaultForPath } = configLib;
-
-function loadVaultPaths(opts = {}) {
-  const env = opts.env || process.env;
-  const homedir = opts.homedir !== undefined ? opts.homedir : opts.homeDir;
-  const repoRoot = opts.repoRoot || configLib.REPO_ROOT;
-  const paths = configLib.loadVaultPaths({
-    env,
-    homedir,
-    repoRoot,
-    configFile: opts.configFile || env.OBSIDIAN_VAULT_TOOLS_CONFIG_FILE || undefined,
-    localConfigFile: opts.localConfigFile || env.OBSIDIAN_VAULT_TOOLS_LOCAL_CONFIG_FILE || undefined,
-  });
-  const scratch = typeof env.OBSIDIAN_VAULT === 'string' ? env.OBSIDIAN_VAULT.trim() : '';
-  if (scratch) {
-    const resolved = path.resolve(configLib.expandHome(scratch, { homedir }));
-    if (!paths.some((p) => configLib.pathKey(p) === configLib.pathKey(resolved))) paths.push(resolved);
-  }
-  return paths;
+  return { harness: canonicalHarness(harness), event: harnessLib.normalizeEventName(event) };
 }
 
 // ---------------------------------------------------------------------------
@@ -189,24 +63,26 @@ function loadVaultPaths(opts = {}) {
 // Post-edit lints explicit files with --vault; stop reuses --hook --sweep.
 // child_process is required lazily, only after the fast path has passed.
 // ---------------------------------------------------------------------------
-function defaultRunLint({ vaultDir, filePaths = [], sweep = false, env } = {}) {
+function defaultRunLint({ vaultDir, filePaths = [], sweep = false, env, harness } = {}) {
   const { spawn } = require('node:child_process');
   const script = path.join(__dirname, '..', 'obsidian-linter', 'obsidian-lint.cjs');
   const args = sweep
     ? ['--hook', '--sweep', '--vault', vaultDir]
     : ['--vault', vaultDir, '--quiet', ...filePaths];
   const input = sweep ? JSON.stringify({ cwd: vaultDir }) : undefined;
+  const entry = harness ? harnessLib.HARNESSES[harness] : null;
+  const timeout = entry && entry.hookTimeoutSec ? entry.hookTimeoutSec * 1000 - 5000 : 55000;
 
   return new Promise((resolve) => {
     let child;
     try {
       child = spawn(process.execPath, [script, ...args], {
         windowsHide: true,
-        timeout: 55000,
+        timeout,
         env: env || process.env,
       });
     } catch (err) {
-      resolve({ status: -1, stdout: '', stderr: `${err && err.message ? err.message : String(err)}\n`, spawnError: true });
+      resolve({ status: -1, stdout: '', stderr: `${cliLib.errorText(err)}\n`, spawnError: true });
       return;
     }
     let stdout = '';
@@ -216,7 +92,7 @@ function defaultRunLint({ vaultDir, filePaths = [], sweep = false, env } = {}) {
     if (child.stdout) child.stdout.on('data', (c) => { stdout += c; });
     if (child.stderr) child.stderr.on('data', (c) => { stderr += c; });
     child.on('error', (err) => done({
-      status: -1, stdout, stderr: stderr + `${err && err.message ? err.message : String(err)}\n`, spawnError: true,
+      status: -1, stdout, stderr: stderr + `${cliLib.errorText(err)}\n`, spawnError: true,
     }));
     child.on('close', (code) => done({ status: code === null || code === undefined ? 2 : code, stdout, stderr }));
     try {
@@ -226,17 +102,15 @@ function defaultRunLint({ vaultDir, filePaths = [], sweep = false, env } = {}) {
   });
 }
 
+// Injection contract (hooks-10, shrunk to the shapes actually used):
+// opts.runLint is the runner function, or opts.loadLinter is an async
+// loader returning the runner function. A loader returning anything else
+// falls through to the real linter instead of silently reporting success.
 async function resolveLintRunner(opts) {
-  const loader = opts.loadLinter || opts.lintLoader || opts.loadLintRunner;
-  if (typeof loader === 'function') {
-    const loaded = await loader();
+  if (typeof opts.runLint === 'function') return opts.runLint;
+  if (typeof opts.loadLinter === 'function') {
+    const loaded = await opts.loadLinter();
     if (typeof loaded === 'function') return loaded;
-    if (loaded && typeof loaded.runLint === 'function') return loaded.runLint;
-    if (loaded && typeof loaded.lintPaths === 'function') return loaded.lintPaths;
-    if (loaded && typeof loaded === 'object') return async () => ({ status: 0, stdout: '', stderr: '' });
-  }
-  for (const key of ['runLint', 'lintFn', 'lintPaths', 'lint']) {
-    if (typeof opts[key] === 'function') return opts[key];
   }
   return (o) => defaultRunLint({ ...o, env: opts.env || (o && o.env) });
 }
@@ -247,16 +121,16 @@ function ensureTrailingNewline(s) {
 }
 
 // Core hook handler. Returns { exitCode, stdout, stderr, ... } and never
-// throws. `loadLinter`/`runLint` can be injected by tests; neither is
-// touched on the fast path.
+// throws. Canonical call shape:
+//   runHook({ harness, event, payload | stdinText },
+//           { vaultPaths, loadLinter | runLint, env, homedir, repoRoot,
+//             configFile, localConfigFile, cwd })
+// `loadLinter`/`runLint` can be injected by tests; neither is touched on
+// the fast path.
 async function runHook(input = {}, opts = {}) {
-  // Accept either runHook({harness,event,payload|stdinText}, opts) or
-  // runHook(payloadObject, {harness,event,...}).
-  let harness = opts.harness || input.harness || 'claude';
-  let event = opts.event || input.event || 'post-edit';
-  harness = normalizeHarness(harness);
-  event = normalizeEventName(event);
-  const env = opts.env || input.env || process.env;
+  const harness = canonicalHarness(input.harness);
+  const event = harnessLib.normalizeEventName(input.event);
+  const env = opts.env || process.env;
   const agyStdout = harness === 'agy' ? '{}\n' : '';
   const finish = (exitCode, stderr, extra = {}) => ({
     exitCode,
@@ -268,32 +142,25 @@ async function runHook(input = {}, opts = {}) {
   });
 
   try {
-    let payload = input.payload !== undefined ? input.payload : (opts.payload !== undefined ? opts.payload : null);
+    let payload = input.payload !== undefined ? input.payload : null;
     if (payload === null && typeof input.stdinText === 'string') {
       try { payload = input.stdinText.trim() ? JSON.parse(input.stdinText) : {}; } catch { payload = {}; }
     }
-    if (payload === null && typeof opts.stdinText === 'string') {
-      try { payload = opts.stdinText.trim() ? JSON.parse(opts.stdinText) : {}; } catch { payload = {}; }
-    }
-    if (payload === null && (input.tool_input || input.toolInput || input.toolCall || input.tool_call ||
-        Array.isArray(input.filePaths) || input.cwd)) {
-      payload = input;
-    }
-    if (payload === null || typeof payload !== 'object') payload = {};
+    if (payload === null || payload === undefined) payload = {};
 
     const normalized = normalizePayload(payload, harness, event);
-    const baseCwd = opts.cwd || input.processCwd || process.cwd();
+    const baseCwd = opts.cwd || process.cwd();
     const cwdAbs = normalized.cwd ? path.resolve(baseCwd, normalized.cwd) : path.resolve(baseCwd);
 
-    let vaultPaths;
-    if (Array.isArray(opts.vaultPaths)) vaultPaths = opts.vaultPaths;
-    else if (typeof opts.loadVaultPaths === 'function') vaultPaths = await opts.loadVaultPaths({ env, homedir: opts.homedir, repoRoot: opts.repoRoot });
-    else if (typeof opts.vaults === 'function') vaultPaths = await opts.vaults({ env });
-    else if (Array.isArray(opts.vaults)) vaultPaths = opts.vaults;
-    else vaultPaths = loadVaultPaths({
-      env, homedir: opts.homedir !== undefined ? opts.homedir : opts.homeDir,
-      repoRoot: opts.repoRoot, configFile: opts.configFile, localConfigFile: opts.localConfigFile,
-    });
+    const vaultPaths = Array.isArray(opts.vaultPaths)
+      ? opts.vaultPaths
+      : configLib.loadHookVaultPaths({
+        env,
+        homedir: opts.homedir,
+        repoRoot: opts.repoRoot,
+        configFile: opts.configFile,
+        localConfigFile: opts.localConfigFile,
+      });
 
     // Fast-path grouping: anything unmatched never reaches the linter.
     const groups = [];
@@ -335,7 +202,7 @@ async function runHook(input = {}, opts = {}) {
         });
       } catch (err) {
         spawnFailed = true;
-        stderrParts.push(`${err && err.message ? err.message : String(err)}\n`);
+        stderrParts.push(`${cliLib.errorText(err)}\n`);
         continue;
       }
       const status = typeof res === 'number' ? res : (res && typeof res.status === 'number' ? res.status : 0);
@@ -355,18 +222,9 @@ async function runHook(input = {}, opts = {}) {
     if (event === 'stop') return finish(0, stderr, { normalized, lintedVaults });
     return finish(lintFailed ? 2 : 0, stderr, { normalized, lintedVaults });
   } catch (err) {
-    const msg = `${err && err.message ? err.message : String(err)}\n`;
+    const msg = `${cliLib.errorText(err)}\n`;
     return finish(0, harness === 'opencode' ? '' : msg);
   }
-}
-const handleHook = runHook;
-const handlePayload = runHook;
-
-async function readStdinText() {
-  if (process.stdin.isTTY) return '';
-  const chunks = [];
-  for await (const c of process.stdin) chunks.push(c);
-  return Buffer.concat(chunks).toString('utf8');
 }
 
 async function main(argv = process.argv.slice(2), opts = {}) {
@@ -374,11 +232,11 @@ async function main(argv = process.argv.slice(2), opts = {}) {
   let stdinText = opts.stdinText;
   if (typeof stdinText !== 'string') {
     try {
-      stdinText = await readStdinText();
+      stdinText = await cliLib.readStdin(process.stdin);
     } catch (err) {
       if (opts.writeOutput !== false) {
         if (harness === 'agy') process.stdout.write('{}\n');
-        if (harness !== 'opencode') process.stderr.write(`${err && err.message ? err.message : String(err)}\n`);
+        if (harness !== 'opencode') process.stderr.write(`${cliLib.errorText(err)}\n`);
       }
       return 0;
     }
@@ -398,7 +256,7 @@ if (require.main === module) {
     try {
       const { harness } = parseArgs(process.argv.slice(2));
       if (harness === 'agy') process.stdout.write('{}\n');
-      if (harness !== 'opencode') process.stderr.write(`${err && err.message ? err.message : String(err)}\n`);
+      if (harness !== 'opencode') process.stderr.write(`${cliLib.errorText(err)}\n`);
     } catch { /* never throw out of the hook */ }
     process.exitCode = 0;
   });
@@ -407,14 +265,6 @@ if (require.main === module) {
 module.exports = {
   parseArgs,
   normalizePayload,
-  normalizeHookPayload,
-  normalizeHarness,
-  normalizeEventName,
-  loadVaultPaths,
-  findVaultForPath,
-  defaultRunLint,
   runHook,
-  handleHook,
-  handlePayload,
   main,
 };

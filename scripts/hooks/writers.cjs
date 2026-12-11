@@ -10,32 +10,38 @@
 // JSON writers read the existing file, remove only entries they own
 // (command contains `agent-hook.cjs` or the legacy `obsidian-lint.cjs`),
 // add the current entries, and write back only if something changed
-// (2-space JSON, trailing newline). Everything else is preserved. The
-// OpenCode plugin is owned outright and regenerated each run.
+// (2-space JSON, trailing newline, atomic temp+rename via lib/fs).
+// Everything else is preserved. The OpenCode plugin is owned outright and
+// regenerated each run from opencode-plugin.tmpl.js next to this file
+// (the generated plugin is standalone and cannot import this repo's lib/).
 //
 // Hook commands use absolute, double-quoted paths (node + agent-hook.cjs),
 // because agy passes the command to cmd.exe exactly as written while Claude
 // runs it in Git Bash on Windows and sh elsewhere. The node path is resolved
-// at setup time, preferring mise's stable major-version install path.
-
+// at setup time (lib/process.cjs resolveNode: mise's stable major-version
+// install path first, then `mise which node`, then the running node).
+//
+// Shared pieces live in scripts/lib/: harness table + list parsing
+// (harnesses.cjs), JSON/text IO + atomic writes (fs.cjs), node/PATH
+// resolution (process.cjs), error text (cli.cjs). The exported names below
+// are the contract setup-machine.cjs and headless/systemd.cjs build on;
+// resolveNodePath/parseHarnessList are thin re-exports of the lib functions.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const AGENT_HOOK_SCRIPT = path.join(__dirname, 'agent-hook.cjs');
-const OWNED_MARKERS = ['agent-hook.cjs', 'obsidian-lint.cjs'];
-const HARNESS_NAMES = ['claude', 'agy', 'opencode'];
-const AGY_GROUP_KEY = 'obsidian-vault-tools';
-const OPENCODE_GROUP_KEY = AGY_GROUP_KEY;
+const configLib = require('../lib/config.cjs');
+const sharedFs = require('../lib/fs.cjs');
+const processLib = require('../lib/process.cjs');
+const cliLib = require('../lib/cli.cjs');
+const harnessLib = require('../lib/harnesses.cjs');
 
-function homeDirOf(opts = {}) {
-  const h = opts.homedir !== undefined ? opts.homedir
-    : (opts.homeDir !== undefined ? opts.homeDir
-      : (opts.home !== undefined ? opts.home : os.homedir()));
-  return typeof h === 'function' ? h() : h;
-}
+const AGENT_HOOK_SCRIPT = path.join(__dirname, 'agent-hook.cjs');
+const AGENT_HOOK_MARKER = 'agent-hook.cjs';
+const LEGACY_MARKER = 'obsidian-lint.cjs';
+const OWNED_MARKERS = [AGENT_HOOK_MARKER, LEGACY_MARKER];
+const AGY_GROUP_KEY = 'obsidian-vault-tools';
 
 function existsSyncOf(opts = {}) {
   return typeof opts.existsSync === 'function' ? opts.existsSync : (p) => fs.existsSync(p);
@@ -46,10 +52,21 @@ function isOwnedCommand(command) {
   return OWNED_MARKERS.some((m) => s.includes(m));
 }
 
+function isLegacyCommand(command) {
+  return String(command || '').includes(LEGACY_MARKER);
+}
+
+function isAgentHookCommand(command) {
+  return String(command || '').includes(AGENT_HOOK_MARKER);
+}
+
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
+// Order-sensitive stable stringify (writers-local by design: hook lists are
+// ordered, so the ruleset array-sorting canonicaliser must not be reused
+// here -- reordered/duplicated entries must not read as "ok").
 function stableStringify(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
@@ -65,208 +82,28 @@ function cloneJson(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 }
 
-function serializeJson(obj) {
-  return `${JSON.stringify(obj, null, 2)}\n`;
-}
-
-function readText(file) {
-  try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
-}
-
-function readJsonInfo(file) {
-  const text = readText(file);
-  if (text === null) return { exists: false, text: null, parsed: null, parseError: null };
-  try {
-    return { exists: true, text, parsed: JSON.parse(text), parseError: null };
-  } catch (err) {
-    return { exists: true, text, parsed: null, parseError: err && err.message ? err.message : String(err) };
-  }
+function samePath(a, b) {
+  return a === b || String(a).replace(/\\/g, '/') === String(b).replace(/\\/g, '/');
 }
 
 function claudeSettingsPath(opts = {}) {
-  return opts.claudeSettingsFile || path.join(homeDirOf(opts), '.claude', 'settings.json');
+  return harnessLib.harnessConfigFile('claude', opts);
 }
 
 function agyHooksPath(opts = {}) {
-  return opts.agyHooksFile || path.join(homeDirOf(opts), '.gemini', 'config', 'hooks.json');
+  return harnessLib.harnessConfigFile('agy', opts);
 }
 
 function opencodePluginPath(opts = {}) {
-  return opts.opencodePluginFile || path.join(homeDirOf(opts), '.config', 'opencode', 'plugins', 'obsidian-vault-tools.js');
+  return harnessLib.harnessConfigFile('opencode', opts);
 }
 
-// ---------------------------------------------------------------------------
-// Node resolution: prefer mise's stable major-version install path
-// (<MISE_DATA_DIR>/installs/node/<major>/...), else `mise which node`.
-// The data dir comes from MISE_DATA_DIR, is inferred from `mise where node`,
-// falls back to XDG_DATA_HOME/mise, then the per-OS default. Nothing about a
-// specific machine or install location is hard-coded.
-// ---------------------------------------------------------------------------
-function runMiseCommand(args, opts = {}) {
-  if (typeof opts.runMise === 'function') {
-    try {
-      const out = opts.runMise(args);
-      if (typeof out === 'string') return out;
-      if (out && typeof out === 'object') return String(out.stdout || out.out || '');
-      return '';
-    } catch { return ''; }
-  }
-  try {
-    const r = spawnSync('mise', args, {
-      encoding: 'utf8', windowsHide: true, timeout: 15000, env: opts.env || process.env,
-    });
-    return `${r.stdout || ''}`;
-  } catch { return ''; }
-}
-
-function firstLine(text) {
-  const s = String(text || '').trim();
-  if (!s) return '';
-  return s.split(/\r?\n/)[0].trim();
-}
-
-function defaultMiseDataDir(opts = {}) {
-  const env = opts.env || process.env;
-  const platform = opts.platform || process.platform;
-  const home = homeDirOf(opts);
-  if (typeof env.MISE_DATA_DIR === 'string' && env.MISE_DATA_DIR.trim()) return env.MISE_DATA_DIR.trim();
-  if (typeof env.XDG_DATA_HOME === 'string' && env.XDG_DATA_HOME.trim()) {
-    return path.join(env.XDG_DATA_HOME.trim(), 'mise');
-  }
-  if (platform === 'win32') {
-    const base = (typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim())
-      ? env.LOCALAPPDATA.trim()
-      : path.join(home, 'AppData', 'Local');
-    return path.join(base, 'mise');
-  }
-  return path.join(home, '.local', 'share', 'mise');
-}
-
-function pathSegments(p) {
-  return String(p || '').split(/[\\/]+/).filter(Boolean);
-}
-
-function inferMiseDataDir(wherePath, platform) {
-  const sep = platform === 'win32' ? '\\' : '/';
-  const raw = String(wherePath || '');
-  const segments = pathSegments(raw);
-  const joinPrefix = (list) => {
-    const joined = list.join(sep);
-    if (platform !== 'win32' && raw.startsWith('/')) return `/${joined}`;
-    if (platform === 'win32' && raw.startsWith('\\\\')) return `\\\\${joined}`;
-    return joined;
-  };
-  // .../<data>/installs/node/<version>
-  for (let i = segments.length - 1; i >= 0; i--) {
-    if (segments[i] === 'installs' && segments[i + 1] === 'node' && i > 0) {
-      return joinPrefix(segments.slice(0, i));
-    }
-  }
-  // .../<data>/i/node-<hash> (mise's hashed install dir on Windows)
-  for (let i = segments.length - 1; i >= 0; i--) {
-    if (segments[i] === 'i' && segments[i + 1] && segments[i + 1].startsWith('node-') && i > 0) {
-      return joinPrefix(segments.slice(0, i));
-    }
-  }
-  return null;
-}
-
-function majorFromWhere(wherePath) {
-  const segments = pathSegments(wherePath);
-  for (let i = segments.length - 1; i >= 0; i--) {
-    if (segments[i] === 'installs' && segments[i + 1] === 'node' && segments[i + 2]) {
-      const m = segments[i + 2].match(/^(\d+)/);
-      if (m) return m[1];
-    }
-    if (/^node-/.test(segments[i])) break;
-  }
-  return null;
-}
-
-function nodeBinaryCandidates(dir, platform) {
-  if (platform === 'win32') {
-    return [
-      path.join(dir, 'node.exe'),
-      path.join(dir, 'bin', 'node.exe'),
-    ];
-  }
-  return [
-    path.join(dir, 'bin', 'node'),
-    path.join(dir, 'node'),
-  ];
-}
-
-function resolveStableNodePath(opts = {}) {
-  const platform = opts.platform || process.platform;
-  const existsSync = existsSyncOf(opts);
-  const whereRaw = opts.miseWhereNode !== undefined ? opts.miseWhereNode
-    : (opts.whereNode !== undefined ? opts.whereNode : runMiseCommand(['where', 'node'], opts));
-  const wherePath = firstLine(whereRaw);
-
-  const dataDirs = [];
-  const addDataDir = (d) => {
-    if (typeof d === 'string' && d.trim() && !dataDirs.includes(d.trim())) dataDirs.push(d.trim());
-  };
-  const env = opts.env || process.env;
-  if (typeof env.MISE_DATA_DIR === 'string' && env.MISE_DATA_DIR.trim()) addDataDir(env.MISE_DATA_DIR.trim());
-  if (wherePath) addDataDir(inferMiseDataDir(wherePath, platform));
-  addDataDir(defaultMiseDataDir(opts));
-
-  const majors = [];
-  const addMajor = (m) => {
-    const s = m === null || m === undefined ? '' : String(m).match(/^(\d+)/);
-    const v = s ? s[1] : '';
-    if (v && !majors.includes(v)) majors.push(v);
-  };
-  addMajor(opts.major);
-  if (wherePath) addMajor(majorFromWhere(wherePath));
-  addMajor(opts.nodeVersion || (process.versions && process.versions.node));
-
-  for (const dataDir of dataDirs) {
-    for (const major of majors) {
-      const stableDir = path.join(dataDir, 'installs', 'node', major);
-      for (const candidate of nodeBinaryCandidates(stableDir, platform)) {
-        try { if (existsSync(candidate)) return candidate; } catch { /* keep looking */ }
-      }
-    }
-  }
-  return null;
-}
-
+// Node resolution is lib/process.cjs resolveNode (one `mise where` spawn,
+// cached, mise found off-PATH). This name stays as the writers export
+// existing callers (setup-machine, systemd) use during the transition.
 function resolveNodePath(opts = {}) {
-  const platform = opts.platform || process.platform;
-  const existsSync = existsSyncOf(opts);
-
-  const stable = resolveStableNodePath(opts);
-  if (stable) return stable;
-
-  // Fall back to `mise which node` (mise is the authority on its own layout).
-  const whichRaw = opts.miseWhichNode !== undefined ? opts.miseWhichNode
-    : (opts.whichNode !== undefined ? opts.whichNode : runMiseCommand(['which', 'node'], opts));
-  const whichPath = firstLine(whichRaw);
-  if (whichPath) return whichPath;
-
-  // Infer from `mise where node` if which was unavailable.
-  const whereRaw = opts.miseWhereNode !== undefined ? opts.miseWhereNode
-    : (opts.whereNode !== undefined ? opts.whereNode : runMiseCommand(['where', 'node'], opts));
-  const wherePath = firstLine(whereRaw);
-  if (wherePath) {
-    for (const candidate of nodeBinaryCandidates(wherePath, platform)) {
-      try { if (existsSync(candidate)) return candidate; } catch { /* keep looking */ }
-    }
-  }
-
-  const execPath = opts.execPath || process.execPath;
-  if (execPath) {
-    try { if (existsSync(execPath)) return execPath; } catch { /* fall through */ }
-    return execPath;
-  }
-  return null;
+  return processLib.resolveNode(opts);
 }
-const getNodePath = resolveNodePath;
-const resolveNode = resolveNodePath;
-const findNodePath = resolveNodePath;
-const getStableNodePath = resolveStableNodePath;
 
 function buildHookCommand(nodePath, scriptPath, harness, event, opts = {}) {
   const platform = opts.platform || process.platform;
@@ -293,8 +130,59 @@ function hookSetup(opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Command diagnostics shared by the JSON writers (check mode reporting:
-// missing entry, stale node/script path, path that does not exist).
+// Hook-entry walking: both entry shapes at either nesting level -- grouped
+// { matcher, hooks: [{ command }] } items and flat { command } items (agy
+// Stop handlers are flat). The walker passes the RAW entry to the callback
+// with its kind, so callers keep their own decision about non-string
+// commands (apply preserves flat non-string commands; collect ignores
+// them). Entries with both `command` and `hooks` classify as groups here
+// (a malformed shape neither writer ever emits).
+// ---------------------------------------------------------------------------
+function entryKind(item) {
+  if (!isPlainObject(item)) return 'other';
+  if (Array.isArray(item.hooks)) return 'group';
+  if ('command' in item) return 'flat';
+  return 'other';
+}
+
+function walkHookEntries(list, visit) {
+  if (!Array.isArray(list)) return;
+  for (const item of list) {
+    const kind = entryKind(item);
+    if (kind === 'group') {
+      for (const entry of item.hooks) visit(entry, 'group', item);
+    } else if (kind === 'flat') {
+      visit(item, 'flat', item);
+    }
+  }
+}
+
+// Remove owned commands from one entry list (in place on the kept items).
+// Returns the kept list and whether anything owned was removed.
+function stripOwnedCommands(list) {
+  let removed = false;
+  const kept = [];
+  for (const item of list) {
+    const kind = entryKind(item);
+    if (kind === 'group') {
+      const before = item.hooks.length;
+      item.hooks = item.hooks.filter((h) => !(isPlainObject(h) && isOwnedCommand(h.command)));
+      if (item.hooks.length < before) removed = true;
+      if (item.hooks.length) kept.push(item);
+    } else if (kind === 'flat') {
+      if (isOwnedCommand(item.command)) removed = true;
+      else kept.push(item);
+    } else {
+      kept.push(item);
+    }
+  }
+  return { kept, removed };
+}
+
+// ---------------------------------------------------------------------------
+// Command diagnostics shared by the JSON writers and the OpenCode writer
+// (check mode reporting: missing entry, stale node/script path, path that
+// does not exist).
 // ---------------------------------------------------------------------------
 function quotedPaths(command) {
   const out = [];
@@ -304,55 +192,122 @@ function quotedPaths(command) {
   return out;
 }
 
-function analyzeCommand(command, expectedCommand, setup, opts = {}) {
+function diagnoseBakedPaths({ nodeToken, scriptToken, setup, existsSync, label, missingNode, missingScript }) {
   const reasons = [];
-  const existsSync = existsSyncOf(opts);
+  if (nodeToken) {
+    if (setup.nodePath && !samePath(nodeToken, setup.nodePath)) {
+      reasons.push(`stale node path ${label}: ${nodeToken}`);
+    }
+    try { if (!existsSync(nodeToken)) reasons.push(`node path does not exist: ${nodeToken}`); } catch { /* ignore */ }
+  } else if (missingNode) {
+    reasons.push(missingNode);
+  }
+  if (scriptToken) {
+    if (setup.scriptPath && !samePath(scriptToken, setup.scriptPath)) {
+      reasons.push(`stale agent-hook path ${label}: ${scriptToken}`);
+    }
+    try { if (!existsSync(scriptToken)) reasons.push(`agent-hook path does not exist: ${scriptToken}`); } catch { /* ignore */ }
+  } else if (missingScript) {
+    reasons.push(missingScript);
+  }
+  return reasons;
+}
+
+function analyzeCommand(command, expectedCommand, setup, opts = {}) {
   const tokens = quotedPaths(command);
   if (tokens.length < 2) {
-    reasons.push('hook command does not use two absolute double-quoted paths (node + agent-hook.cjs)');
-    return reasons;
+    return ['hook command does not use two absolute double-quoted paths (node + agent-hook.cjs)'];
   }
-  const [nodeToken, scriptToken] = tokens;
-  if (setup.nodePath && nodeToken !== setup.nodePath && nodeToken.replace(/\\/g, '/') !== String(setup.nodePath).replace(/\\/g, '/')) {
-    reasons.push(`stale node path in hook command: ${nodeToken}`);
-  }
-  try { if (!existsSync(nodeToken)) reasons.push(`node path does not exist: ${nodeToken}`); } catch { /* ignore */ }
-  if (setup.scriptPath && scriptToken !== setup.scriptPath && scriptToken.replace(/\\/g, '/') !== String(setup.scriptPath).replace(/\\/g, '/')) {
-    reasons.push(`stale agent-hook path in hook command: ${scriptToken}`);
-  }
-  try { if (!existsSync(scriptToken)) reasons.push(`agent-hook path does not exist: ${scriptToken}`); } catch { /* ignore */ }
+  const reasons = diagnoseBakedPaths({
+    nodeToken: tokens[0],
+    scriptToken: tokens[1],
+    setup,
+    existsSync: existsSyncOf(opts),
+    label: 'in hook command',
+  });
   if (reasons.length === 0 && command !== expectedCommand) {
     reasons.push('hook command differs from the expected command');
   }
   return reasons;
 }
 
-function finishJsonWriter({ harness, file, oldInfo, newObj, checkOnly, diagnose }) {
+// Entry diagnosis shared by Claude and agy: report extra legacy
+// obsidian-lint.cjs entries, then require exactly one agent-hook.cjs
+// entry per required event (scoped by the caller's `matches` predicate).
+function legacyHookReasons(entries, keyOf) {
+  const keys = [...new Set(entries.filter((e) => isLegacyCommand(e.command)).map(keyOf))];
+  return keys.map((k) => `extra old obsidian-lint.cjs hook in ${k}`);
+}
+
+function diagnoseRequiredEntries(entries, { labelPrefix, required, matches, setup, opts }) {
+  const reasons = [];
+  for (const req of required) {
+    const found = entries.filter((e) => matches(e, req));
+    if (found.length === 0) reasons.push(`${labelPrefix} ${req.label} agent-hook entry is missing`);
+    else if (found.length > 1) reasons.push(`${labelPrefix} ${req.label} has ${found.length} agent-hook entries (expected 1)`);
+    else reasons.push(...analyzeCommand(found[0].command, req.expected, setup, opts));
+  }
+  return reasons;
+}
+
+// ---------------------------------------------------------------------------
+// Writer finish step (one skeleton for JSON and text writers): unchanged
+// (semantic-equal for JSON, byte-equal for text) -> ok/drift on baked-path
+// reasons only; check mode -> drift with the diagnosis; otherwise an
+// atomic write via lib/fs.writeAtomic. Check-mode option is `check`.
+// ---------------------------------------------------------------------------
+function finishWriter({ harness, file, desired, check, unchanged, diagnoseReasons, diffReason }) {
+  if (unchanged) {
+    const pathReasons = diagnoseReasons.filter((r) => /does not exist/.test(r));
+    if (check && pathReasons.length) {
+      return { harness, status: 'drift', file, reasons: pathReasons, changed: false };
+    }
+    return { harness, status: 'ok', file, reasons: pathReasons, changed: false };
+  }
+  if (check) {
+    const reasons = diagnoseReasons.length ? diagnoseReasons : [diffReason];
+    return { harness, status: 'drift', file, reasons, changed: false };
+  }
+  try {
+    sharedFs.writeAtomic(file, desired);
+  } catch (err) {
+    return { harness, status: 'fail', file, reasons: [`could not write ${file}: ${cliLib.errorText(err)}`], changed: false };
+  }
+  return { harness, status: 'changed', file, reasons: diagnoseReasons, changed: true };
+}
+
+function finishJsonWriter({ harness, file, oldInfo, newObj, check, diagnose }) {
   if (oldInfo.parseError) {
     return { harness, status: 'fail', file, reasons: [`invalid JSON in ${file}: ${oldInfo.parseError}`], changed: false };
   }
   if (oldInfo.exists && !isPlainObject(oldInfo.parsed)) {
     return { harness, status: 'fail', file, reasons: [`top-level JSON in ${file} must be an object; refusing to overwrite`], changed: false };
   }
-  const diagReasons = diagnose ? diagnose(oldInfo.exists ? oldInfo.parsed : {}) : [];
-  if (oldInfo.exists && semanticEqual(oldInfo.parsed, newObj)) {
-    const pathReasons = diagReasons.filter((r) => /does not exist/.test(r));
-    if (checkOnly && pathReasons.length) {
-      return { harness, status: 'drift', file, reasons: pathReasons, changed: false };
-    }
-    return { harness, status: 'ok', file, reasons: pathReasons, changed: false };
-  }
-  if (checkOnly) {
-    const reasons = diagReasons.length ? diagReasons : [`${harness} hook configuration differs from the desired configuration`];
-    return { harness, status: 'drift', file, reasons, changed: false };
-  }
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, serializeJson(newObj));
-  } catch (err) {
-    return { harness, status: 'fail', file, reasons: [`could not write ${file}: ${err && err.message ? err.message : String(err)}`], changed: false };
-  }
-  return { harness, status: 'changed', file, reasons: diagReasons, changed: true };
+  const diagnoseReasons = diagnose ? diagnose(oldInfo.exists ? oldInfo.parsed : {}) : [];
+  return finishWriter({
+    harness,
+    file,
+    desired: sharedFs.serializeJson(newObj),
+    check,
+    // Semantic (order-insensitive) equality, NOT byte equality: a settings
+    // file that already says the right thing in a different key order is
+    // left untouched, formatting included.
+    unchanged: Boolean(oldInfo.exists && semanticEqual(oldInfo.parsed, newObj)),
+    diagnoseReasons,
+    diffReason: `${harness} hook configuration differs from the desired configuration`,
+  });
+}
+
+function finishTextWriter({ harness, file, desired, check, existing, diagnoseReasons, diffReason }) {
+  return finishWriter({
+    harness,
+    file,
+    desired,
+    check,
+    unchanged: existing === desired,
+    diagnoseReasons,
+    diffReason,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -363,28 +318,19 @@ function applyClaudeHooks(settings, postCommand, stopCommand) {
   for (const eventName of Object.keys(settings.hooks)) {
     const groups = settings.hooks[eventName];
     if (!Array.isArray(groups)) continue;
-    const kept = [];
-    for (const group of groups) {
-      if (isPlainObject(group) && Array.isArray(group.hooks)) {
-        group.hooks = group.hooks.filter((h) => !(isPlainObject(h) && isOwnedCommand(h.command)));
-        if (group.hooks.length) kept.push(group);
-      } else if (isPlainObject(group) && 'command' in group) {
-        if (!isOwnedCommand(group.command)) kept.push(group);
-      } else {
-        kept.push(group);
-      }
-    }
+    const { kept } = stripOwnedCommands(groups);
     if (kept.length) settings.hooks[eventName] = kept;
     else delete settings.hooks[eventName];
   }
   if (!Array.isArray(settings.hooks.PostToolUse)) settings.hooks.PostToolUse = [];
   if (!Array.isArray(settings.hooks.Stop)) settings.hooks.Stop = [];
+  const claude = harnessLib.HARNESSES.claude;
   settings.hooks.PostToolUse.push({
-    matcher: 'Write|Edit|MultiEdit',
-    hooks: [{ type: 'command', command: postCommand, timeout: 60 }],
+    matcher: claude.postEditMatcher,
+    hooks: [{ type: 'command', command: postCommand, timeout: claude.hookTimeoutSec }],
   });
   settings.hooks.Stop.push({
-    hooks: [{ type: 'command', command: stopCommand, timeout: 60 }],
+    hooks: [{ type: 'command', command: stopCommand, timeout: claude.hookTimeoutSec }],
   });
   return settings;
 }
@@ -393,44 +339,42 @@ function collectClaudeEntries(settings) {
   const entries = [];
   const hooks = isPlainObject(settings) && isPlainObject(settings.hooks) ? settings.hooks : {};
   for (const [eventName, groups] of Object.entries(hooks)) {
-    if (!Array.isArray(groups)) continue;
-    for (const group of groups) {
-      if (isPlainObject(group) && Array.isArray(group.hooks)) {
-        for (const h of group.hooks) entries.push({ event: eventName, command: String((h && h.command) || '') });
-      } else if (isPlainObject(group) && typeof group.command === 'string') {
-        entries.push({ event: eventName, command: group.command });
+    walkHookEntries(groups, (entry, kind) => {
+      if (kind === 'group') {
+        entries.push({ event: eventName, command: String((entry && entry.command) || '') });
+      } else if (typeof entry.command === 'string') {
+        entries.push({ event: eventName, command: entry.command });
       }
-    }
+    });
   }
   return entries;
 }
 
 function diagnoseClaude(settings, setup, opts) {
-  const reasons = [];
   const entries = collectClaudeEntries(settings);
-  const oldEvents = [...new Set(entries.filter((e) => e.command.includes('obsidian-lint.cjs')).map((e) => e.event))];
-  for (const ev of oldEvents) reasons.push(`extra old obsidian-lint.cjs hook in ${ev}`);
-  const required = [
-    { event: 'PostToolUse', expected: setup.commands.claudePost, label: 'PostToolUse' },
-    { event: 'Stop', expected: setup.commands.claudeStop, label: 'Stop' },
+  return [
+    ...legacyHookReasons(entries, (e) => e.event),
+    ...diagnoseRequiredEntries(entries, {
+      labelPrefix: 'Claude',
+      required: [
+        { event: 'PostToolUse', expected: setup.commands.claudePost, label: 'PostToolUse' },
+        { event: 'Stop', expected: setup.commands.claudeStop, label: 'Stop' },
+      ],
+      matches: (e, req) => e.event === req.event && isAgentHookCommand(e.command),
+      setup,
+      opts,
+    }),
   ];
-  for (const req of required) {
-    const matches = entries.filter((e) => e.event === req.event && e.command.includes('agent-hook.cjs'));
-    if (matches.length === 0) reasons.push(`Claude ${req.label} agent-hook entry is missing`);
-    else if (matches.length > 1) reasons.push(`Claude ${req.label} has ${matches.length} agent-hook entries (expected 1)`);
-    else reasons.push(...analyzeCommand(matches[0].command, req.expected, setup, opts));
-  }
-  return reasons;
 }
 
 function writeClaudeHooks(opts = {}) {
-  const checkOnly = Boolean(opts.checkOnly || opts.check);
+  const check = Boolean(opts.check);
   const setup = hookSetup(opts);
   const file = claudeSettingsPath(opts);
   if (!setup.nodePath) {
     return { harness: 'claude', status: 'fail', file, reasons: ['could not resolve an absolute node path (mise which node failed)'], changed: false };
   }
-  const oldInfo = readJsonInfo(file);
+  const oldInfo = sharedFs.tryReadJson(file);
   if (oldInfo.exists && isPlainObject(oldInfo.parsed) && oldInfo.parsed.hooks !== undefined &&
       !isPlainObject(oldInfo.parsed.hooks)) {
     return { harness: 'claude', status: 'fail', file, reasons: [`hooks in ${file} must be an object; refusing to overwrite`], changed: false };
@@ -438,14 +382,14 @@ function writeClaudeHooks(opts = {}) {
   const next = oldInfo.exists && isPlainObject(oldInfo.parsed) ? cloneJson(oldInfo.parsed) : {};
   applyClaudeHooks(next, setup.commands.claudePost, setup.commands.claudeStop);
   const result = finishJsonWriter({
-    harness: 'claude', file, oldInfo, newObj: next, checkOnly,
+    harness: 'claude', file, oldInfo, newObj: next, check,
     diagnose: (old) => diagnoseClaude(old, setup, opts),
   });
   return { ...result, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
 }
-const installClaudeHooks = writeClaudeHooks;
+
 function checkClaudeHooks(opts = {}) {
-  return writeClaudeHooks({ ...opts, checkOnly: true });
+  return writeClaudeHooks({ ...opts, check: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -455,16 +399,17 @@ function checkClaudeHooks(opts = {}) {
 // stripped from them so legacy hooks cannot double-lint).
 // ---------------------------------------------------------------------------
 function desiredAgyGroup(postCommand, stopCommand) {
+  const agy = harnessLib.HARNESSES.agy;
   return {
     enabled: true,
     PostToolUse: [
       {
-        matcher: 'write_file|edit_file',
-        hooks: [{ type: 'command', command: postCommand, timeout: 60 }],
+        matcher: agy.postEditMatcher,
+        hooks: [{ type: 'command', command: postCommand, timeout: agy.hookTimeoutSec }],
       },
     ],
     // Stop handlers are FLAT (no matcher/hooks wrapper).
-    Stop: [{ type: 'command', command: stopCommand, timeout: 60 }],
+    Stop: [{ type: 'command', command: stopCommand, timeout: agy.hookTimeoutSec }],
   };
 }
 
@@ -477,20 +422,8 @@ function stripOwnedFromAgyOtherGroups(obj) {
     for (const eventName of Object.keys(group)) {
       const value = group[eventName];
       if (!Array.isArray(value)) continue;
-      const kept = [];
-      for (const item of value) {
-        if (isPlainObject(item) && typeof item.command === 'string') {
-          if (isOwnedCommand(item.command)) { removedOwned = true; continue; }
-          kept.push(item);
-        } else if (isPlainObject(item) && Array.isArray(item.hooks)) {
-          const before = item.hooks.length;
-          item.hooks = item.hooks.filter((h) => !(isPlainObject(h) && isOwnedCommand(h.command)));
-          if (item.hooks.length < before) removedOwned = true;
-          if (item.hooks.length) kept.push(item);
-        } else {
-          kept.push(item);
-        }
-      }
+      const { kept, removed } = stripOwnedCommands(value);
+      if (removed) removedOwned = true;
       if (kept.length) group[eventName] = kept;
       else delete group[eventName];
     }
@@ -511,16 +444,13 @@ function collectAgyEntries(hooksFile) {
   for (const [groupName, group] of Object.entries(hooksFile)) {
     if (!isPlainObject(group)) continue;
     for (const [eventName, value] of Object.entries(group)) {
-      if (!Array.isArray(value)) continue;
-      for (const item of value) {
-        if (isPlainObject(item) && typeof item.command === 'string') {
-          entries.push({ group: groupName, event: eventName, command: item.command });
-        } else if (isPlainObject(item) && Array.isArray(item.hooks)) {
-          for (const h of item.hooks) {
-            entries.push({ group: groupName, event: eventName, command: String((h && h.command) || '') });
-          }
+      walkHookEntries(value, (entry, kind) => {
+        if (kind === 'group') {
+          entries.push({ group: groupName, event: eventName, command: String((entry && entry.command) || '') });
+        } else if (typeof entry.command === 'string') {
+          entries.push({ group: groupName, event: eventName, command: entry.command });
         }
-      }
+      });
     }
   }
   return entries;
@@ -529,9 +459,8 @@ function collectAgyEntries(hooksFile) {
 function diagnoseAgy(hooksFile, setup, opts) {
   const reasons = [];
   const entries = collectAgyEntries(hooksFile);
-  const oldGroups = [...new Set(entries.filter((e) => e.command.includes('obsidian-lint.cjs')).map((e) => `${e.group}:${e.event}`))];
-  for (const where of oldGroups) reasons.push(`extra old obsidian-lint.cjs hook in ${where}`);
-  const outside = entries.filter((e) => e.group !== AGY_GROUP_KEY && e.command.includes('agent-hook.cjs'));
+  reasons.push(...legacyHookReasons(entries, (e) => `${e.group}:${e.event}`));
+  const outside = entries.filter((e) => e.group !== AGY_GROUP_KEY && isAgentHookCommand(e.command));
   if (outside.length) reasons.push(`extra agent-hook.cjs entries outside the ${AGY_GROUP_KEY} group`);
   const group = isPlainObject(hooksFile) ? hooksFile[AGY_GROUP_KEY] : null;
   if (!isPlainObject(group)) {
@@ -539,299 +468,65 @@ function diagnoseAgy(hooksFile, setup, opts) {
     return reasons;
   }
   if (group.enabled !== true) reasons.push(`Antigravity ${AGY_GROUP_KEY} group is not enabled`);
-  const required = [
-    { event: 'PostToolUse', expected: setup.commands.agyPost, label: 'PostToolUse' },
-    { event: 'Stop', expected: setup.commands.agyStop, label: 'Stop' },
-  ];
-  for (const req of required) {
-    const matches = entries.filter((e) => e.group === AGY_GROUP_KEY && e.event === req.event && e.command.includes('agent-hook.cjs'));
-    if (matches.length === 0) reasons.push(`Antigravity ${req.label} agent-hook entry is missing`);
-    else if (matches.length > 1) reasons.push(`Antigravity ${req.label} has ${matches.length} agent-hook entries (expected 1)`);
-    else reasons.push(...analyzeCommand(matches[0].command, req.expected, setup, opts));
-  }
+  reasons.push(...diagnoseRequiredEntries(entries, {
+    labelPrefix: 'Antigravity',
+    required: [
+      { event: 'PostToolUse', expected: setup.commands.agyPost, label: 'PostToolUse' },
+      { event: 'Stop', expected: setup.commands.agyStop, label: 'Stop' },
+    ],
+    matches: (e, req) => e.group === AGY_GROUP_KEY && e.event === req.event && isAgentHookCommand(e.command),
+    setup,
+    opts,
+  }));
   return reasons;
 }
 
 function writeAgyHooks(opts = {}) {
-  const checkOnly = Boolean(opts.checkOnly || opts.check);
+  const check = Boolean(opts.check);
   const setup = hookSetup(opts);
   const file = agyHooksPath(opts);
   if (!setup.nodePath) {
     return { harness: 'agy', status: 'fail', file, reasons: ['could not resolve an absolute node path (mise which node failed)'], changed: false };
   }
-  const oldInfo = readJsonInfo(file);
+  const oldInfo = sharedFs.tryReadJson(file);
   const next = oldInfo.exists && isPlainObject(oldInfo.parsed) ? cloneJson(oldInfo.parsed) : {};
   applyAgyHooks(next, setup.commands.agyPost, setup.commands.agyStop);
   const result = finishJsonWriter({
-    harness: 'agy', file, oldInfo, newObj: next, checkOnly,
+    harness: 'agy', file, oldInfo, newObj: next, check,
     diagnose: (old) => diagnoseAgy(old, setup, opts),
   });
   return { ...result, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
 }
-const installAgyHooks = writeAgyHooks;
+
 function checkAgyHooks(opts = {}) {
-  return writeAgyHooks({ ...opts, checkOnly: true });
+  return writeAgyHooks({ ...opts, check: true });
 }
 
 // ---------------------------------------------------------------------------
 // OpenCode plugin (generated, owned outright, regenerated each run).
 // Covers V1 (`server()` returning tool.execute.after + event hooks) and V2
 // (`setup(ctx)` with ctx.tool.hook / ctx.event.subscribe + abort cleanup).
+// The template is opencode-plugin.tmpl.js verbatim next to this file; the
+// generated plugin stays standalone (it cannot import this repo's lib/).
 // ---------------------------------------------------------------------------
-const OPENCODE_PLUGIN_TEMPLATE = String.raw`// Generated by obsidian-vault-tools (\`mise run setup\`). Do not edit;
-// this file is regenerated on every setup run. It lints notes written by
-// OpenCode inside configured Obsidian vaults via scripts/hooks/agent-hook.cjs.
-import { spawn } from "node:child_process";
+let cachedPluginTemplate = null;
 
-const NODE_PATH = __NODE_PATH_JSON__;
-const SCRIPT_PATH = __SCRIPT_PATH_JSON__;
-const ELIGIBLE_TOOLS = new Set([
-  "write", "edit", "patch", "apply_patch", "write_file", "edit_file",
-]);
-
-function isObject(v) {
-  return Boolean(v) && typeof v === "object";
-}
-
-function firstString() {
-  for (let i = 0; i < arguments.length; i++) {
-    const v = arguments[i];
-    if (typeof v === "string" && v.trim() !== "") return v;
-    if (typeof v === "number" && isFinite(v)) return String(v);
+function opencodePluginTemplate() {
+  if (cachedPluginTemplate === null) {
+    cachedPluginTemplate = fs.readFileSync(path.join(__dirname, 'opencode-plugin.tmpl.js'), 'utf8');
   }
-  return "";
+  return cachedPluginTemplate;
 }
-
-function toolNameOf(source) {
-  if (!isObject(source)) return "";
-  const candidates = [
-    source.tool, source.toolName, source.tool_name,
-    isObject(source.tool) ? source.tool.name : "",
-    isObject(source.tool) ? source.tool.id : "",
-    isObject(source.input) ? source.input.tool : "",
-    isObject(source.input) ? source.input.toolName : "",
-    source.toolCall ? source.toolCall.name : "",
-    source.tool_call ? source.tool_call.name : "",
-    source.name,
-  ];
-  for (const c of candidates) {
-    const s = firstString(c).toLowerCase();
-    if (!s || s === "execute.after" || s === "tool.execute.after") continue;
-    return s;
-  }
-  return "";
-}
-
-function argsOf(source) {
-  if (!isObject(source)) return {};
-  let args = source.args || source.input || source.arguments ||
-    (source.toolCall && (source.toolCall.args || source.toolCall.arguments)) ||
-    (source.tool_call && (source.tool_call.args || source.tool_call.arguments)) || {};
-  if (isObject(args) && isObject(args.args)) args = args.args;
-  if (isObject(args) && isObject(args.input) && !args.path && !args.filePath && !args.patchText) args = args.input;
-  return isObject(args) ? args : {};
-}
-
-function sessionIdOf() {
-  for (let i = 0; i < arguments.length; i++) {
-    const s = arguments[i];
-    if (!isObject(s)) continue;
-    const v = firstString(
-      s.sessionID, s.sessionId, s.session_id,
-      isObject(s.properties) ? s.properties.sessionID : "",
-      isObject(s.properties) ? s.properties.sessionId : "",
-      isObject(s.properties) ? s.properties.session_id : "",
-      isObject(s.session) ? s.session.id : "",
-      isObject(s.session) ? s.session.sessionID : "",
-      isObject(s.input) ? s.input.sessionID : "",
-      isObject(s.input) ? s.input.sessionId : ""
-    );
-    if (v) return v;
-  }
-  return "";
-}
-
-function pathsFromArgs(args, toolName) {
-  const out = [];
-  const push = (v) => {
-    const s = firstString(v).trim().replace(/^["']|["']$/g, "").replace(/^\x60|\x60$/g, "");
-    if (s && out.indexOf(s) === -1) out.push(s);
-  };
-  if (!isObject(args)) return out;
-  push(args.path); push(args.filePath); push(args.file_path); push(args.Path);
-  push(args.file); push(args.targetFile); push(args.target_file);
-  if (Array.isArray(args.files)) {
-    for (const f of args.files) push(isObject(f) ? firstString(f.path, f.filePath, f.file_path) : f);
-  }
-  const patchTexts = [];
-  const collectText = (v) => { if (typeof v === "string" && v.indexOf("***") !== -1) patchTexts.push(v); };
-  collectText(args.patchText); collectText(args.patch_text); collectText(args.patch); collectText(args.diff);
-  const isPatch = toolName === "patch" || toolName === "apply_patch" || patchTexts.length > 0;
-  if (isPatch) {
-    for (const text of patchTexts) {
-      const re = /^\*\*\*\s+(?:Add File|Update File|Move to):[ \t]*(.+)$/gm;
-      let m;
-      while ((m = re.exec(text)) !== null) push(m[1]);
-    }
-  }
-  return out;
-}
-
-function cwdOf(state) {
-  for (let i = 0; i < arguments.length; i++) {
-    const s = arguments[i];
-    if (!isObject(s)) continue;
-    const v = firstString(s.cwd, s.directory, s.worktree, s.workspacePath, s.workspace_path);
-    if (v) return v;
-  }
-  if (state && state.defaultCwd) return state.defaultCwd;
-  try { return process.cwd(); } catch { return ""; }
-}
-
-async function runAgentHook(eventName, filePaths, cwd) {
-  try {
-    const payload = JSON.stringify({ filePaths: filePaths || [], cwd: cwd || "" });
-    const argv = [NODE_PATH, SCRIPT_PATH, "--harness", "opencode", "--event", eventName];
-    if (typeof Bun !== "undefined" && Bun && typeof Bun.spawn === "function") {
-      const proc = Bun.spawn(argv, { stdin: "pipe", stdout: "ignore", stderr: "ignore", windowsHide: true });
-      try {
-        const stdin = proc && proc.stdin;
-        if (stdin && typeof stdin.write === "function") {
-          stdin.write(payload);
-          if (typeof stdin.end === "function") stdin.end();
-        } else if (proc && typeof proc.write === "function") {
-          proc.write(payload);
-        } else if (stdin && typeof stdin.getWriter === "function") {
-          const writer = stdin.getWriter();
-          await writer.write(new TextEncoder().encode(payload));
-          await writer.close();
-        }
-      } catch { /* swallow */ }
-      try { if (proc && proc.exited && typeof proc.exited.then === "function") await proc.exited; } catch { /* swallow */ }
-      return;
-    }
-    await new Promise((resolve) => {
-      let child;
-      try {
-        child = spawn(NODE_PATH, argv.slice(1), { windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
-      } catch { resolve(); return; }
-      let done = false;
-      const finish = () => { if (!done) { done = true; resolve(); } };
-      child.on("error", finish);
-      child.on("close", finish);
-      try {
-        if (child.stdin) {
-          child.stdin.on("error", () => {});
-          child.stdin.end(payload);
-        }
-      } catch { finish(); }
-    });
-  } catch { /* a broken hook must not break agent turns */ }
-}
-
-function makeState(source) {
-  return {
-    swept: new Set(),
-    defaultCwd: isObject(source) ? firstString(source.directory, source.worktree, source.cwd) : "",
-  };
-}
-
-async function handlePostEdit(state, source) {
-  try {
-    if (isObject(source) && typeof source.status === "string" && source.status !== "completed") return;
-    const args = argsOf(source);
-    const tool = toolNameOf(source) || toolNameOf(args);
-    if (tool && !ELIGIBLE_TOOLS.has(tool)) return;
-    const filePaths = pathsFromArgs(args, tool);
-    if (!filePaths.length) return;
-    const sid = sessionIdOf(source, args);
-    if (sid) state.swept.delete(sid);
-    await runAgentHook("post-edit", filePaths, cwdOf(state, source, args));
-  } catch { /* swallow */ }
-}
-
-async function handleTurnEnd(state, event) {
-  try {
-    const ev = isObject(event) && isObject(event.event) ? event.event : event;
-    const type = firstString(isObject(ev) ? ev.type : "", isObject(ev) ? ev.name : "");
-    if (type !== "session.idle" && type !== "session.execution.succeeded") return;
-    const sid = sessionIdOf(ev) || "default";
-    if (state.swept.has(sid)) return;
-    state.swept.add(sid);
-    await runAgentHook("stop", [], cwdOf(state, ev));
-  } catch { /* swallow */ }
-}
-
-export default {
-  id: "obsidian-vault-tools",
-  async server(serverInput) {
-    const state = makeState(serverInput);
-    return {
-      "tool.execute.after": async (input, output) => {
-        await handlePostEdit(state, input);
-      },
-      event: async (input) => {
-        const ev = isObject(input) && input.event ? input.event : input;
-        await handleTurnEnd(state, ev);
-      },
-    };
-  },
-  async setup(ctx) {
-    const state = makeState(ctx);
-    try {
-      if (ctx && ctx.tool && typeof ctx.tool.hook === "function") {
-        await ctx.tool.hook("execute.after", async (event) => {
-          await handlePostEdit(state, event);
-        });
-      }
-    } catch { /* swallow */ }
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const onEvent = async (ev) => { await handleTurnEnd(state, ev); };
-    let unsubscribe = null;
-    try {
-      if (ctx && ctx.event && typeof ctx.event.subscribe === "function") {
-        let sub;
-        try {
-          sub = ctx.event.subscribe({ signal: controller ? controller.signal : undefined }, onEvent);
-        } catch {
-          sub = ctx.event.subscribe(onEvent);
-        }
-        if (sub && typeof sub.then === "function") {
-          try { sub = await sub; } catch { sub = null; }
-        }
-        if (typeof sub === "function") unsubscribe = sub;
-        else if (sub && typeof sub.unsubscribe === "function") unsubscribe = () => sub.unsubscribe();
-        if (sub && typeof sub[Symbol.asyncIterator] === "function") {
-          (async () => {
-            try {
-              for await (const ev of sub) {
-                await onEvent(ev);
-                if (controller && controller.signal && controller.signal.aborted) break;
-              }
-            } catch { /* swallow */ }
-          })();
-        }
-      }
-    } catch { /* swallow */ }
-    return () => {
-      try { if (controller) controller.abort(); } catch { /* swallow */ }
-      try { if (unsubscribe) unsubscribe(); } catch { /* swallow */ }
-    };
-  },
-};
-`;
 
 function buildOpenCodePlugin(opts = {}) {
   const setup = opts.nodePath !== undefined && opts.scriptPath !== undefined
     ? { nodePath: opts.nodePath, scriptPath: opts.scriptPath }
     : hookSetup(opts);
   if (!setup.nodePath) return null;
-  return OPENCODE_PLUGIN_TEMPLATE
+  return opencodePluginTemplate()
     .replaceAll('__NODE_PATH_JSON__', JSON.stringify(String(setup.nodePath)))
     .replaceAll('__SCRIPT_PATH_JSON__', JSON.stringify(String(setup.scriptPath || AGENT_HOOK_SCRIPT)));
 }
-const generateOpenCodePlugin = buildOpenCodePlugin;
-const renderOpenCodePlugin = buildOpenCodePlugin;
 
 function parseBakedPaths(content) {
   const grab = (name) => {
@@ -842,137 +537,85 @@ function parseBakedPaths(content) {
   return { nodePath: grab('NODE_PATH'), scriptPath: grab('SCRIPT_PATH') };
 }
 
+function diagnoseOpenCodePlugin(existing, setup, opts, file) {
+  if (existing === null) return [`OpenCode plugin is missing: ${file}`];
+  const baked = parseBakedPaths(existing);
+  return diagnoseBakedPaths({
+    nodeToken: baked.nodePath,
+    scriptToken: baked.scriptPath,
+    setup,
+    existsSync: existsSyncOf(opts),
+    label: 'in OpenCode plugin',
+    missingNode: 'OpenCode plugin has no baked node path',
+    missingScript: 'OpenCode plugin has no baked agent-hook path',
+  });
+}
+
 function writeOpenCodePlugin(opts = {}) {
-  const checkOnly = Boolean(opts.checkOnly || opts.check);
+  const check = Boolean(opts.check);
   const setup = hookSetup(opts);
   const file = opencodePluginPath(opts);
   if (!setup.nodePath) {
     return { harness: 'opencode', status: 'fail', file, reasons: ['could not resolve an absolute node path (mise which node failed)'], changed: false };
   }
   const desired = buildOpenCodePlugin({ nodePath: setup.nodePath, scriptPath: setup.scriptPath });
-  const existing = readText(file);
-  const diagnose = () => {
-    const reasons = [];
-    if (existing === null) return [`OpenCode plugin is missing: ${file}`];
-    const baked = parseBakedPaths(existing);
-    if (!baked.nodePath) reasons.push('OpenCode plugin has no baked node path');
-    else {
-      if (setup.nodePath && baked.nodePath !== setup.nodePath) reasons.push(`stale node path in OpenCode plugin: ${baked.nodePath}`);
-      try { if (!existsSyncOf(opts)(baked.nodePath)) reasons.push(`node path does not exist: ${baked.nodePath}`); } catch { /* ignore */ }
-    }
-    if (!baked.scriptPath) reasons.push('OpenCode plugin has no baked agent-hook path');
-    else {
-      if (setup.scriptPath && baked.scriptPath !== setup.scriptPath) reasons.push(`stale agent-hook path in OpenCode plugin: ${baked.scriptPath}`);
-      try { if (!existsSyncOf(opts)(baked.scriptPath)) reasons.push(`agent-hook path does not exist: ${baked.scriptPath}`); } catch { /* ignore */ }
-    }
-    return reasons;
-  };
-  if (existing === desired) {
-    const pathReasons = diagnose().filter((r) => /does not exist/.test(r));
-    if (checkOnly && pathReasons.length) {
-      return { harness: 'opencode', status: 'drift', file, reasons: pathReasons, changed: false, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
-    }
-    return { harness: 'opencode', status: 'ok', file, reasons: pathReasons, changed: false, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
-  }
-  if (checkOnly) {
-    const reasons = diagnose();
-    if (!reasons.length) reasons.push('OpenCode plugin differs from the generated plugin');
-    return { harness: 'opencode', status: 'drift', file, reasons, changed: false, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
-  }
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, desired);
-  } catch (err) {
-    return { harness: 'opencode', status: 'fail', file, reasons: [`could not write ${file}: ${err && err.message ? err.message : String(err)}`], changed: false };
-  }
-  return { harness: 'opencode', status: 'changed', file, reasons: diagnose(), changed: true, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
+  const existing = sharedFs.readText(file);
+  const result = finishTextWriter({
+    harness: 'opencode',
+    file,
+    desired,
+    check,
+    existing,
+    diagnoseReasons: diagnoseOpenCodePlugin(existing, setup, opts, file),
+    diffReason: 'OpenCode plugin differs from the generated plugin',
+  });
+  return { ...result, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
 }
-const installOpenCodePlugin = writeOpenCodePlugin;
+
 function checkOpenCodePlugin(opts = {}) {
-  return writeOpenCodePlugin({ ...opts, checkOnly: true });
+  return writeOpenCodePlugin({ ...opts, check: true });
 }
 
 // ---------------------------------------------------------------------------
 // Harness presence + orchestrated install/check
 // ---------------------------------------------------------------------------
-function findOnPath(name, opts = {}) {
+// Binary lookup for presence detection only: an injected whichBinary wins;
+// otherwise lib/process.which with the mise fallback DISABLED (misePath:
+// null unless the caller supplied one) so presence stays a pure PATH walk
+// -- no spawn. A harness counts as present when its config dir exists or
+// one of its table binaries is found.
+function findBinary(name, opts = {}) {
   if (typeof opts.whichBinary === 'function') {
     try { const r = opts.whichBinary(name, opts); return r ? String(r) : null; } catch { return null; }
   }
-  if (typeof opts.which === 'function') {
-    try { const r = opts.which(name, opts); return r ? String(r) : null; } catch { return null; }
-  }
-  const env = opts.env || process.env;
-  const platform = opts.platform || process.platform;
-  const pathEnv = String(env.PATH || env.Path || '');
-  if (!pathEnv) return null;
-  const existsSync = existsSyncOf(opts);
-  const names = platform === 'win32' ? [name, `${name}.exe`, `${name}.cmd`, `${name}.bat`] : [name];
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir.trim()) continue;
-    for (const n of names) {
-      const candidate = path.join(dir.trim(), n);
-      try {
-        if (!existsSync(candidate)) continue;
-        if (platform !== 'win32' && typeof opts.existsSync !== 'function') {
-          try { fs.accessSync(candidate, fs.constants.X_OK); } catch { continue; }
-        }
-        return candidate;
-      } catch { /* keep looking */ }
-    }
-  }
-  return null;
-}
-const whichOnPath = findOnPath;
-
-function harnessConfigDir(harness, opts = {}) {
-  const home = homeDirOf(opts);
-  switch (harness) {
-    case 'claude': return path.join(home, '.claude');
-    case 'agy': return path.join(home, '.gemini');
-    case 'opencode': return path.join(home, '.config', 'opencode');
-    default: return home;
-  }
+  return processLib.which(name, {
+    env: opts.env,
+    platform: opts.platform,
+    homedir: configLib.homeDirOf(opts),
+    existsSync: typeof opts.existsSync === 'function' ? opts.existsSync : undefined,
+    misePath: opts.misePath !== undefined ? opts.misePath : null,
+  });
 }
 
 function harnessPresent(harness, opts = {}) {
-  if (typeof opts.isPresent === 'function') {
-    try { return Boolean(opts.isPresent(harness, opts)); } catch { /* fall through */ }
-  }
-  if (typeof opts.harnessPresent === 'function') {
-    try { return Boolean(opts.harnessPresent(harness, opts)); } catch { /* fall through */ }
-  }
+  const entry = harnessLib.HARNESSES[harness];
+  if (!entry) return false;
   const existsSync = existsSyncOf(opts);
-  try { if (existsSync(harnessConfigDir(harness, opts))) return true; } catch { /* ignore */ }
-  const binaries = {
-    claude: ['claude'],
-    agy: ['agy', 'antigravity'],
-    opencode: ['opencode'],
-  }[harness] || [harness];
-  for (const b of binaries) {
-    if (findOnPath(b, opts)) return true;
+  try { if (existsSync(harnessLib.harnessConfigDir(harness, opts))) return true; } catch { /* ignore */ }
+  for (const b of entry.binaries) {
+    if (findBinary(b, opts)) return true;
   }
   return false;
 }
-const isHarnessPresent = harnessPresent;
 
-function parseHarnessList(value) {
-  if (value === null || value === undefined) return null;
-  const raw = Array.isArray(value) ? value.flatMap((v) => String(v).split(',')) : String(value).split(',');
-  const out = [];
-  for (const part of raw) {
-    let h = part.trim().toLowerCase();
-    if (h === 'antigravity' || h === 'gemini') h = 'agy';
-    if (HARNESS_NAMES.includes(h) && !out.includes(h)) out.push(h);
-  }
-  return out.length ? out : null;
-}
+const parseHarnessList = harnessLib.parseHarnessList;
 
 // ---------------------------------------------------------------------------
 // Scratch-note verification (check mode): run each installed hook once
 // against a note in a temporary vault that is created and deleted here.
 // OBSIDIAN_VAULT / OBSIDIAN_LINT_EXTRA_VAULTS point the hook at the temp
-// vault only, so nothing touches a real vault.
+// vault only, so nothing touches a real vault. This is the single home of
+// scratch verification for every caller (setup-machine delegates here).
 // ---------------------------------------------------------------------------
 function findGitBashExe() {
   const candidates = [
@@ -985,28 +628,30 @@ function findGitBashExe() {
 
 function runCommandInShell(command, stdinText, harness, env, opts = {}) {
   const platform = opts.platform || process.platform;
-  const base = {
-    input: stdinText, encoding: 'utf8', timeout: 60000, windowsHide: true, env,
-  };
   if (platform === 'win32') {
     if (harness === 'claude') {
       const gitBash = findGitBashExe();
-      if (gitBash) return spawnSync(gitBash, ['-c', command], base);
+      if (gitBash) {
+        return processLib.runSync(gitBash, ['-c', command], {
+          input: stdinText, timeout: 60000, env,
+        });
+      }
     }
-    const r = spawnSync(command, { ...base, shell: true });
-    return r;
+    // shell:true with no args array is the one case lib/process.runSync
+    // does not model (it always passes an args array); spawn directly.
+    return spawnSync(command, {
+      input: stdinText, encoding: 'utf8', timeout: 60000, windowsHide: true, shell: true, env,
+    });
   }
-  return spawnSync('sh', ['-c', command], base);
+  return processLib.runSync('sh', ['-c', command], {
+    input: stdinText, timeout: 60000, env,
+  });
 }
 
 function scratchPluginSourceDir(opts = {}) {
-  const explicit = opts.pluginSourceDir || opts.linterPluginDir || opts.fixturePluginDir || null;
-  if (explicit) return explicit;
-  const seedVault = opts.seedVaultDir || opts.copyPluginFromVault || null;
-  if (seedVault) return path.join(seedVault, '.obsidian', 'plugins', 'obsidian-linter');
+  if (opts.pluginSourceDir) return opts.pluginSourceDir;
   try {
-    const configLib = require('../lib/config.cjs');
-    const cfg = configLib.loadConfig({ homedir: homeDirOf(opts) });
+    const cfg = configLib.loadConfig({ homedir: configLib.homeDirOf(opts) });
     for (const v of (cfg && cfg.vaults) || []) {
       const dir = path.join(v.path, '.obsidian', 'plugins', 'obsidian-linter');
       if (fs.existsSync(path.join(dir, 'main.js'))) return dir;
@@ -1029,14 +674,14 @@ function seedScratchPlugin(tmpVault, opts) {
 function scratchAttemptsFor(harness, opts) {
   const attempts = [];
   if (harness === 'claude') {
-    const info = readJsonInfo(claudeSettingsPath(opts));
+    const info = sharedFs.tryReadJson(claudeSettingsPath(opts));
     if (!isPlainObject(info.parsed)) return attempts;
     const wanted = [
       { event: 'post-edit', configEvent: 'PostToolUse' },
       { event: 'stop', configEvent: 'Stop' },
     ];
     for (const w of wanted) {
-      const entry = collectClaudeEntries(info.parsed).find((e) => e.event === w.configEvent && e.command.includes('agent-hook.cjs'));
+      const entry = collectClaudeEntries(info.parsed).find((e) => e.event === w.configEvent && isAgentHookCommand(e.command));
       if (entry) {
         attempts.push({
           event: w.event,
@@ -1048,9 +693,9 @@ function scratchAttemptsFor(harness, opts) {
       }
     }
   } else if (harness === 'agy') {
-    const info = readJsonInfo(agyHooksPath(opts));
+    const info = sharedFs.tryReadJson(agyHooksPath(opts));
     if (!isPlainObject(info.parsed)) return attempts;
-    const entries = collectAgyEntries(info.parsed).filter((e) => e.group === AGY_GROUP_KEY && e.command.includes('agent-hook.cjs'));
+    const entries = collectAgyEntries(info.parsed).filter((e) => e.group === AGY_GROUP_KEY && isAgentHookCommand(e.command));
     const post = entries.find((e) => e.event === 'PostToolUse');
     const stop = entries.find((e) => e.event === 'Stop');
     if (post) {
@@ -1069,7 +714,7 @@ function scratchAttemptsFor(harness, opts) {
     }
   } else if (harness === 'opencode') {
     const file = opencodePluginPath(opts);
-    const text = readText(file);
+    const text = sharedFs.readText(file);
     if (text === null) return attempts;
     const baked = parseBakedPaths(text);
     if (!baked.nodePath || !baked.scriptPath) return attempts;
@@ -1100,7 +745,7 @@ function verifyInstalledHookOnScratch(harness, opts = {}) {
   });
   if (usable.length === 0) return { harness, ran: false, ok: false, reasons: [] };
 
-  const injected = opts.runHookCommand || opts.runScratchHook || opts.runHook || null;
+  const injected = typeof opts.runHookCommand === 'function' ? opts.runHookCommand : null;
   const reasons = [];
   for (const attempt of usable) {
     const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidian-hook-check-'));
@@ -1118,7 +763,7 @@ function verifyInstalledHookOnScratch(harness, opts = {}) {
         OBSIDIAN_LINT_BACKEND: 'headless',
       };
       let r;
-      if (typeof injected === 'function') {
+      if (injected) {
         r = injected({
           harness, event: attempt.event, command: attempt.command || null,
           nodePath: attempt.nodePath || null, scriptPath: attempt.scriptPath || null,
@@ -1129,12 +774,12 @@ function verifyInstalledHookOnScratch(harness, opts = {}) {
       } else if (attempt.command) {
         r = runCommandInShell(attempt.command, stdinText, harness, env, opts);
       } else {
-        r = spawnSync(attempt.nodePath, [attempt.scriptPath, '--harness', 'opencode', '--event', attempt.event], {
-          input: stdinText, encoding: 'utf8', timeout: 60000, windowsHide: true, env,
+        r = processLib.runSync(attempt.nodePath, [attempt.scriptPath, '--harness', 'opencode', '--event', attempt.event], {
+          input: stdinText, timeout: 60000, env,
         });
       }
       if (!r || r.error) {
-        reasons.push(`${attempt.event} scratch run failed: ${r && r.error ? r.error.message : 'no result'}`);
+        reasons.push(`${attempt.event} scratch run failed: ${r && r.error ? cliLib.errorText(r.error) : 'no result'}`);
         continue;
       }
       const status = typeof r.status === 'number' ? r.status : 0;
@@ -1147,14 +792,13 @@ function verifyInstalledHookOnScratch(harness, opts = {}) {
         reasons.push(`${attempt.event} scratch run exited 0 but did not lint the scratch note`);
       }
     } catch (err) {
-      reasons.push(`${attempt.event} scratch run failed: ${err && err.message ? err.message : String(err)}`);
+      reasons.push(`${attempt.event} scratch run failed: ${cliLib.errorText(err)}`);
     } finally {
       fs.rmSync(tmpVault, { recursive: true, force: true });
     }
   }
   return { harness, ran: true, ok: reasons.length === 0, reasons };
 }
-const runScratchVerification = verifyInstalledHookOnScratch;
 
 const WRITERS = {
   claude: writeClaudeHooks,
@@ -1163,30 +807,32 @@ const WRITERS = {
 };
 
 function installAgentHooks(opts = {}) {
-  const checkOnly = Boolean(opts.checkOnly || opts.check);
+  const check = Boolean(opts.check);
+  // lib parseHarnessList: null/undefined -> null (detect presence); any
+  // other input with nothing valid left -> [] (select nothing). A bogus
+  // --harness therefore skips every harness instead of installing all.
   const forced = opts.harnesses !== undefined ? parseHarnessList(opts.harnesses) : null;
-  const runScratch = opts.runScratch !== undefined ? Boolean(opts.runScratch) : checkOnly;
   const results = [];
   let cachedNodePath = opts.nodePath;
   let nodeResolved = opts.nodePath !== undefined;
 
-  for (const harness of HARNESS_NAMES) {
+  for (const harness of harnessLib.HARNESS_NAMES) {
     let result;
-    if (forced && !forced.includes(harness)) {
+    if (forced !== null && !forced.includes(harness)) {
       result = { harness, status: 'skipped', file: null, reasons: ['not selected by --harness'], changed: false };
-    } else if (!forced && !harnessPresent(harness, opts)) {
+    } else if (forced === null && !harnessPresent(harness, opts)) {
       result = { harness, status: 'skipped', file: null, reasons: ['not installed'], changed: false };
     } else {
       if (!nodeResolved) { cachedNodePath = resolveNodePath(opts); nodeResolved = true; }
       try {
-        result = WRITERS[harness]({ ...opts, nodePath: cachedNodePath, checkOnly });
+        result = WRITERS[harness]({ ...opts, nodePath: cachedNodePath, check });
       } catch (err) {
         result = {
           harness, status: 'fail', file: null, changed: false,
-          reasons: [`${err && err.message ? err.message : String(err)}`],
+          reasons: [cliLib.errorText(err)],
         };
       }
-      if (checkOnly && runScratch && (result.status === 'ok' || result.status === 'drift')) {
+      if (check && (result.status === 'ok' || result.status === 'drift')) {
         try {
           const scratch = verifyInstalledHookOnScratch(harness, { ...opts, nodePath: cachedNodePath });
           result.scratch = scratch;
@@ -1196,7 +842,7 @@ function installAgentHooks(opts = {}) {
         } catch (err) {
           result = {
             ...result, status: 'fail',
-            reasons: [...(result.reasons || []), `scratch verification failed: ${err && err.message ? err.message : String(err)}`],
+            reasons: [...(result.reasons || []), `scratch verification failed: ${cliLib.errorText(err)}`],
           };
         }
       }
@@ -1208,59 +854,22 @@ function installAgentHooks(opts = {}) {
   }
   return results;
 }
-const setupAgentHooks = installAgentHooks;
-const runAgentHookSetup = installAgentHooks;
 
 module.exports = {
-  REPO_ROOT,
-  AGENT_HOOK_SCRIPT,
-  OWNED_MARKERS,
-  HARNESS_NAMES,
-  AGY_GROUP_KEY,
-  OPENCODE_GROUP_KEY,
-  homeDirOf,
-  isOwnedCommand,
   claudeSettingsPath,
   agyHooksPath,
   opencodePluginPath,
   resolveNodePath,
-  getNodePath,
-  resolveNode,
-  findNodePath,
-  getStableNodePath,
-  resolveStableNodePath,
-  defaultMiseDataDir,
   buildHookCommand,
-  hookSetup,
   writeClaudeHooks,
-  installClaudeHooks,
-  checkClaudeHooks,
-  applyClaudeHooks,
-  collectClaudeEntries,
-  diagnoseClaude,
   writeAgyHooks,
-  installAgyHooks,
-  checkAgyHooks,
-  desiredAgyGroup,
-  applyAgyHooks,
-  collectAgyEntries,
-  diagnoseAgy,
-  buildOpenCodePlugin,
-  generateOpenCodePlugin,
-  renderOpenCodePlugin,
-  parseBakedPaths,
   writeOpenCodePlugin,
-  installOpenCodePlugin,
+  checkClaudeHooks,
+  checkAgyHooks,
   checkOpenCodePlugin,
-  findOnPath,
-  whichOnPath,
-  harnessPresent,
-  isHarnessPresent,
-  harnessConfigDir,
+  buildOpenCodePlugin,
+  parseBakedPaths,
   parseHarnessList,
   verifyInstalledHookOnScratch,
-  runScratchVerification,
   installAgentHooks,
-  setupAgentHooks,
-  runAgentHookSetup,
 };

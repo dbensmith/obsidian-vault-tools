@@ -3,37 +3,27 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
+const { tmpDir, cleanupDir, installFakeLinter } = require('../lib/test-helpers.cjs');
+const configLib = require('../lib/config.cjs');
 const obsLint = require('./obsidian-lint.cjs');
 const LINT_CJS = path.join(__dirname, 'lint.cjs');
 const OBS_LINT_CJS = path.join(__dirname, 'obsidian-lint.cjs');
-const FAKE_LINTER_DIR = path.join(__dirname, 'fixtures', 'fake-linter');
-
-function installFakeLinter(vaultDir) {
-  const pluginDir = path.join(vaultDir, '.obsidian', 'plugins', 'obsidian-linter');
-  fs.mkdirSync(pluginDir, { recursive: true });
-  for (const name of ['main.js', 'manifest.json', 'styles.css']) {
-    fs.copyFileSync(path.join(FAKE_LINTER_DIR, name), path.join(pluginDir, name));
-  }
-  return pluginDir;
-}
 
 test('lint.cjs fallback reads TARGET vault data.json instead of canonical rules when present', () => {
-  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'lint-target-data-'));
+  const tmpVault = tmpDir('lint-target-data-');
   try {
-    const pluginDir = installFakeLinter(tmpVault);
     // Start from the canonical rules and customize filesToIgnore to ignore CustomIgnored.md
-    const canonicalData = JSON.parse(
-      fs.readFileSync(path.join(__dirname, '..', '..', 'rules', 'obsidian-linter', 'data.json'), 'utf8')
-    );
-    canonicalData.filesToIgnore = [
-      ...(canonicalData.filesToIgnore || []),
-      { label: 'custom', match: 'CustomIgnored\\.md$', flags: 'i' },
-    ];
-    fs.writeFileSync(path.join(pluginDir, 'data.json'), JSON.stringify(canonicalData, null, 2), 'utf8');
+    installFakeLinter(tmpVault, {
+      mutateData(data) {
+        data.filesToIgnore = [
+          ...(data.filesToIgnore || []),
+          { label: 'custom', match: 'CustomIgnored\\.md$', flags: 'i' },
+        ];
+      },
+    });
 
     const ignoredNote = path.join(tmpVault, 'CustomIgnored.md');
     fs.writeFileSync(ignoredNote, '# CustomIgnored\n\nTrailing spaces   \n', 'utf8');
@@ -45,7 +35,7 @@ test('lint.cjs fallback reads TARGET vault data.json instead of canonical rules 
     assert.equal(r.status, 0, `expected CustomIgnored.md to be ignored via target vault data.json, got: ${r.stdout}${r.stderr}`);
     assert.equal(fs.readFileSync(ignoredNote, 'utf8'), '# CustomIgnored\n\nTrailing spaces   \n');
   } finally {
-    fs.rmSync(tmpVault, { recursive: true, force: true });
+    cleanupDir(tmpVault);
   }
 });
 
@@ -110,7 +100,7 @@ test('obsidian-lint.cjs lintVaultViaCli launches app minimized when not running,
 });
 
 test('obsidian-lint.cjs falls back cleanly to lint.cjs when vault is not registered in obsidian.json', () => {
-  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'obs-lint-fallback-'));
+  const tmpVault = tmpDir('obs-lint-fallback-');
   try {
     installFakeLinter(tmpVault);
     const notePath = path.join(tmpVault, 'FallbackNote.md');
@@ -123,12 +113,12 @@ test('obsidian-lint.cjs falls back cleanly to lint.cjs when vault is not registe
     assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
     assert.match(fs.readFileSync(notePath, 'utf8'), /^---\ntitle: FallbackNote\n/);
   } finally {
-    fs.rmSync(tmpVault, { recursive: true, force: true });
+    cleanupDir(tmpVault);
   }
 });
 
 test('obsidian-lint.cjs --hook works with OBSIDIAN_LINT_EXTRA_VAULTS for scratch hook verification', () => {
-  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'obs-lint-hook-scratch-'));
+  const tmpVault = tmpDir('obs-lint-hook-scratch-');
   try {
     installFakeLinter(tmpVault);
     const notePath = path.join(tmpVault, 'Scratch.md');
@@ -147,23 +137,29 @@ test('obsidian-lint.cjs --hook works with OBSIDIAN_LINT_EXTRA_VAULTS for scratch
     assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
     assert.match(fs.readFileSync(notePath, 'utf8'), /^---\ntitle: Scratch\n/);
   } finally {
-    fs.rmSync(tmpVault, { recursive: true, force: true });
+    cleanupDir(tmpVault);
   }
 });
 
-test('obsidian-lint.cjs resolveVaultDir uses --vault, OBSIDIAN_VAULT, then the configured vault containing the target/cwd', () => {
+test('config resolveVaultDir uses --vault, OBSIDIAN_VAULT, then the configured vault containing the target/cwd', () => {
   const notes = { folder: 'Notes', remoteVault: 'Notes', path: path.resolve('C:\\Users\\user\\Obsidian\\Notes') };
   const work = { folder: 'Work', remoteVault: 'Work', path: path.resolve('C:\\Users\\user\\Obsidian\\Work') };
   const cfg = { vaults: [notes, work] };
 
-  assert.equal(obsLint.resolveVaultDir('Notes', cfg), notes.path);
-  assert.equal(obsLint.resolveVaultDir('work', cfg), work.path);
-  assert.equal(obsLint.resolveVaultDir('C:\\Elsewhere\\Vault', cfg), path.resolve('C:\\Elsewhere\\Vault'));
-  assert.equal(obsLint.resolveVaultDir(null, cfg, { env: { OBSIDIAN_VAULT: 'C:\\Env\\Vault' } }), path.resolve('C:\\Env\\Vault'));
+  assert.equal(configLib.resolveVaultDir('Notes', cfg), notes.path);
+  assert.equal(configLib.resolveVaultDir('work', cfg), work.path);
+  assert.equal(configLib.resolveVaultDir('C:\\Elsewhere\\Vault', cfg), path.resolve('C:\\Elsewhere\\Vault'));
+  assert.equal(configLib.resolveVaultDir(null, cfg, { env: { OBSIDIAN_VAULT: 'C:\\Env\\Vault' } }), path.resolve('C:\\Env\\Vault'));
   assert.equal(
-    obsLint.resolveVaultDir(null, cfg, { env: {}, targetPath: path.join(notes.path, 'sub', 'a.md'), cwd: 'C:\\elsewhere' }),
+    configLib.resolveVaultDir(null, cfg, { env: {}, targetPath: path.join(notes.path, 'sub', 'a.md'), cwd: 'C:\\elsewhere' }),
     notes.path
   );
-  assert.equal(obsLint.resolveVaultDir(null, cfg, { env: {}, cwd: path.join(work.path, 'sub') }), work.path);
-  assert.equal(obsLint.resolveVaultDir(null, cfg, { env: {}, cwd: 'C:\\elsewhere' }), null);
+  assert.equal(configLib.resolveVaultDir(null, cfg, { env: {}, cwd: path.join(work.path, 'sub') }), work.path);
+  assert.equal(configLib.resolveVaultDir(null, cfg, { env: {}, cwd: 'C:\\elsewhere' }), null);
+});
+
+test('obsidian-lint.cjs strict parsing exits 2 on unknown flags', () => {
+  const r = spawnSync(process.execPath, [OBS_LINT_CJS, '--bogus'], { encoding: 'utf8' });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /unknown option: --bogus/);
 });

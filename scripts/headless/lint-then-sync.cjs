@@ -28,12 +28,21 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawnSync } = require('node:child_process');
 
 const common = require('../obsidian-sync/common.cjs');
+const configLib = require('../lib/config.cjs');
 const secretsLib = require('../lib/secrets.cjs');
+const cliLib = require('../lib/cli.cjs');
+const fsLib = require('../lib/fs.cjs');
+const processLib = require('../lib/process.cjs');
+const {
+  collectVaultMd,
+  toVaultRel,
+  parseLintOutput,
+  normalizeLintError,
+  normalizeLintResult,
+} = require('../obsidian-linter/lint-shared.cjs');
 
-const REPO_ROOT = common.REPO_ROOT;
 const DEFAULT_STATE_FILENAME = 'lint-then-sync-state.json';
 const DEFAULT_LINT_SCRIPT = path.join(__dirname, '..', 'obsidian-linter', 'lint.cjs');
 const DEFAULT_SYNC_TIMEOUT_MS = 1800000;
@@ -58,29 +67,10 @@ function toMs(value) {
 }
 
 function parseArgs(argv = []) {
-  const out = { vault: null, dryRun: false, help: false };
-  const args = [...argv];
-  for (let i = 0; i < args.length; i++) {
-    const a = String(args[i]);
-    if (a === '--dry-run') {
-      out.dryRun = true;
-    } else if (a === '--vault') {
-      if (!args[i + 1]) throw new Error('--vault requires a vault folder');
-      out.vault = String(args[++i]);
-    } else if (a.startsWith('--vault=')) {
-      out.vault = a.slice('--vault='.length);
-      if (!out.vault) throw new Error('--vault requires a vault folder');
-    } else if (a === '--help' || a === '-h') {
-      out.help = true;
-    } else if (a.startsWith('-')) {
-      throw new Error(`unknown option: ${a}`);
-    } else {
-      throw new Error(`unexpected argument: ${a}`);
-    }
-  }
-  return out;
+  const parsed = cliLib.parseArgs(argv, { booleans: ['dry-run'], values: ['vault'] });
+  if (parsed.rest.length) throw new cliLib.UsageError(`unexpected argument: ${parsed.rest[0]}`);
+  return { vault: parsed.values.vault, dryRun: parsed.flags.dryRun, help: parsed.flags.help };
 }
-const parseCliArgs = parseArgs;
 
 function usage() {
   return [
@@ -92,28 +82,13 @@ function usage() {
   ].join('\n');
 }
 
-function makeLogger(opts = {}) {
-  const objectLogger = opts.logger && typeof opts.logger === 'object' ? opts.logger : {};
-  const info = opts.log || opts.logger?.log || objectLogger.info || objectLogger.log || ((m) => console.log(m));
-  const error = opts.logError || objectLogger.error || info;
-  const warn = opts.logWarn || objectLogger.warn || objectLogger.warning || info;
-  return {
-    log: (m) => info(String(m)),
-    error: (m) => error(String(m)),
-    warn: (m) => warn(String(m)),
-  };
-}
-
 function secretValuesToRedact(opts = {}) {
   const values = [];
   const add = (v) => { if (v !== null && v !== undefined && String(v) !== '') values.push(String(v)); };
-  for (const list of [opts.secretsToRedact, opts.secretValues, opts.redactSecrets, opts.secrets]) {
-    if (Array.isArray(list)) list.forEach(add);
-  }
+  if (Array.isArray(opts.secretsToRedact)) opts.secretsToRedact.forEach(add);
   const env = opts.env || process.env;
   for (const [key, value] of Object.entries(env || {})) {
-    if (key === 'OBSIDIAN_PASSWORD' || key === 'OBSIDIAN_MFA' || key === 'OBSIDIAN_EMAIL'
-      || key.startsWith('OBSIDIAN_E2EE_')) {
+    if (secretsLib.ACCOUNT_SECRET_NAMES.includes(key) || key.startsWith(secretsLib.E2EE_SECRET_PREFIX)) {
       add(value);
     }
   }
@@ -122,44 +97,15 @@ function secretValuesToRedact(opts = {}) {
 
 function redactSyncOutput(text, opts = {}) {
   let out = secretsLib.redactSecrets(text == null ? '' : String(text), secretValuesToRedact(opts));
-  out = out.replace(/op:\/\/[^\s"']+/g, '***');
+  out = secretsLib.redactOpRefs(out, '***');
   return out;
 }
 
-function normalizeRunResult(raw, fallbackText = '') {
-  if (raw === null || raw === undefined) return { status: 0, out: fallbackText };
-  if (typeof raw === 'number') return { status: raw, out: fallbackText };
-  if (typeof raw === 'string') return { status: 0, out: raw };
-  const status = raw.status ?? raw.exitCode ?? raw.code ?? (raw.error ? -1 : 0);
-  let out = '';
-  if (typeof raw.out === 'string' && raw.out !== '') out = raw.out;
-  else out = `${raw.stdout || ''}${raw.stderr || ''}`.trim();
-  if (!out && raw.error) out = raw.error.message ? String(raw.error.message) : String(raw.error);
-  return { status, out: out || fallbackText, stdout: raw.stdout || '', stderr: raw.stderr || '', error: raw.error };
-}
-
 // ---------------------------------------------------------------------------
-// Vault note selection
+// Vault note selection (walkFiles via lint-shared: sorted, tolerant)
 // ---------------------------------------------------------------------------
-function isHiddenSegment(name) {
-  return name.startsWith('.') || name === 'node_modules';
-}
-
 function collectVaultNotes(vaultDir) {
-  const out = [];
-  const walk = (dir) => {
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const ent of entries) {
-      if (isHiddenSegment(ent.name)) continue;
-      const abs = path.join(dir, ent.name);
-      if (ent.isDirectory()) walk(abs);
-      else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) out.push(abs);
-    }
-  };
-  walk(path.resolve(vaultDir));
-  out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return out;
+  return collectVaultMd(vaultDir);
 }
 
 function selectChangedNotes(vaultDir, sinceMs) {
@@ -169,12 +115,6 @@ function selectChangedNotes(vaultDir, sinceMs) {
   return all.filter((abs) => {
     try { return fs.statSync(abs).mtimeMs > since; } catch { return false; }
   });
-}
-const changedNotesSince = selectChangedNotes;
-
-function toVaultRel(vaultPath, absPath) {
-  const rel = path.relative(path.resolve(vaultPath), path.resolve(absPath));
-  return rel.split(path.sep).join('/');
 }
 
 // ---------------------------------------------------------------------------
@@ -201,20 +141,14 @@ function normalizeStateMap(parsed) {
 }
 
 function loadState(stateFile) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-    return { vaults: normalizeStateMap(parsed) };
-  } catch {
-    return { vaults: {} };
-  }
+  const probe = fsLib.tryReadJson(stateFile);
+  if (!probe.exists || probe.parseError) return { vaults: {} };
+  return { vaults: normalizeStateMap(probe.parsed) };
 }
 
 function saveState(stateFile, vaultsMap) {
   const map = normalizeStateMap({ vaults: vaultsMap });
-  fs.mkdirSync(path.dirname(path.resolve(stateFile)), { recursive: true });
-  const tmp = `${stateFile}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify({ vaults: map }, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmp, stateFile);
+  fsLib.writeAtomic(stateFile, fsLib.serializeJson({ vaults: map }));
   return map;
 }
 
@@ -238,9 +172,8 @@ function parseLockPid(content) {
 }
 
 function isProcessAlive(pid, opts = {}) {
-  const probe = opts.isProcessAlive || opts.isAlive || opts.processAlive;
-  if (typeof probe === 'function') {
-    try { return Boolean(probe(pid)); } catch { return false; }
+  if (typeof opts.isProcessAlive === 'function') {
+    try { return Boolean(opts.isProcessAlive(pid)); } catch { return false; }
   }
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -275,7 +208,7 @@ function acquireLock(vault, opts = {}) {
           if (parseLockPid(content) === process.pid) fs.rmSync(lockPath, { force: true });
         } catch { /* already gone */ }
       };
-      return { acquired: true, held: true, lockPath, pid: process.pid, holderPid: process.pid, release, unlock: release };
+      return { acquired: true, held: true, lockPath, pid: process.pid, holderPid: process.pid, release };
     } catch (err) {
       if (!err || err.code !== 'EEXIST') throw err;
     }
@@ -291,7 +224,7 @@ function acquireLock(vault, opts = {}) {
     const holderPid = parseLockPid(content);
     if (holderPid && isProcessAlive(holderPid, opts)) {
       const noop = () => {};
-      return { acquired: false, held: true, lockPath, pid: null, holderPid, release: noop, unlock: noop };
+      return { acquired: false, held: true, lockPath, pid: null, holderPid, release: noop };
     }
     if (!holderPid && stat) {
       // A just-created lock with nothing written yet may belong to a process
@@ -299,97 +232,28 @@ function acquireLock(vault, opts = {}) {
       const ageMs = Date.now() - stat.mtimeMs;
       if (ageMs >= 0 && ageMs < 5000) {
         const noop = () => {};
-        return { acquired: false, held: true, lockPath, pid: null, holderPid: null, release: noop, unlock: noop };
+        return { acquired: false, held: true, lockPath, pid: null, holderPid: null, release: noop };
       }
     }
     // Stale lock: dead holder, garbage, or an old empty file. Reclaim it.
     try { fs.rmSync(lockPath, { force: true }); } catch { /* retry loop decides */ }
   }
   const noop = () => {};
-  return { acquired: false, held: true, lockPath, pid: null, holderPid: null, release: noop, unlock: noop };
+  return { acquired: false, held: true, lockPath, pid: null, holderPid: null, release: noop };
 }
-const tryAcquireLock = acquireLock;
 
 // ---------------------------------------------------------------------------
-// Headless linter (default: subprocess to lint.cjs, batched)
+// Headless linter (default: subprocess to lint.cjs --json, batched)
 // ---------------------------------------------------------------------------
-function parseLintOutput(text) {
-  const changed = [];
-  const errors = [];
-  for (const rawLine of String(text || '').split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const changedMatch = line.match(/^(?:changed|would change):\s*(.+)$/);
-    if (changedMatch) {
-      changed.push(changedMatch[1].trim());
-      continue;
-    }
-    if (line.startsWith('obsidian-linter:')) {
-      const rest = line.slice('obsidian-linter:'.length).trim();
-      const m = rest.match(/^(.+?):\s+(.*)$/);
-      if (m) errors.push({ path: m[1].trim(), message: m[2].trim() });
-      else if (rest) errors.push({ path: null, message: rest });
-    }
-  }
-  return { changed, errors };
-}
-const parseLintErrors = (text) => parseLintOutput(text).errors;
-
-function normalizeLintError(raw, vaultPath) {
-  if (raw && typeof raw === 'object') {
-    let p = raw.path || raw.file || raw.relPath || null;
-    if (p && vaultPath && path.isAbsolute(String(p))) p = toVaultRel(vaultPath, String(p));
-    return {
-      path: p ? String(p) : null,
-      message: String(raw.message || raw.error || raw.details || 'could not be linted'),
-    };
-  }
-  const s = String(raw || '').trim();
-  const parsed = parseLintOutput(s.startsWith('obsidian-linter:') ? s : `obsidian-linter: ${s}`);
-  if (parsed.errors.length) return normalizeLintError(parsed.errors[0], vaultPath);
-  const m = s.match(/^(.+?):\s+(.*)$/);
-  if (m && /\.md$/i.test(m[1].trim())) return { path: m[1].trim(), message: m[2].trim() };
-  return { path: null, message: s || 'could not be linted' };
-}
-
-function normalizeLintResult(raw, vaultPath) {
-  if (raw === null || raw === undefined) return { status: 0, out: '', errors: [], changed: [] };
-  if (typeof raw === 'number') return { status: raw, out: '', errors: [], changed: [] };
-  if (typeof raw === 'string') {
-    return { status: 0, out: raw, errors: [], changed: parseLintOutput(raw).changed };
-  }
-  const status = raw.status ?? raw.exitCode ?? raw.code ?? (raw.error ? 2 : 0);
-  const out = (typeof raw.out === 'string' && raw.out !== '')
-    ? raw.out
-    : `${raw.stdout || ''}${raw.stderr || ''}`.trim();
-  const parsed = parseLintOutput(out);
-  let errors = [];
-  const rawErrors = raw.errors || raw.errorList || null;
-  if (Array.isArray(rawErrors) && rawErrors.length) {
-    errors = rawErrors.map((e) => normalizeLintError(e, vaultPath));
-  } else if (parsed.errors.length) {
-    errors = parsed.errors.map((e) => normalizeLintError(e, vaultPath));
-  } else if (status === 2) {
-    if (raw.error) {
-      errors = [{ path: null, message: String(raw.error.message || raw.error) }];
-    } else {
-      const firstLine = out.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-      errors = [{ path: null, message: firstLine || 'linter failed' }];
-    }
-  }
-  return { status, out, errors, changed: parsed.changed };
-}
-
 async function defaultLintVault(request = {}) {
   const vault = request.vault || {};
   const vaultPath = request.vaultPath || vault.path;
-  const files = request.files || request.absoluteFiles || [];
+  const files = request.files || [];
   const dryRun = Boolean(request.dryRun);
-  const lintScript = request.lintScriptPath || request.lintScript || DEFAULT_LINT_SCRIPT;
-  const spawnFn = request.spawnLint || request.spawnSync || spawnSync;
+  const lintScript = request.lintScript || DEFAULT_LINT_SCRIPT;
   const nodePath = request.nodePath || process.execPath;
   const batchSize = Math.max(1, Number(request.lintBatchSize) || DEFAULT_LINT_BATCH_SIZE);
-  const timeout = request.lintTimeout ?? request.timeout ?? DEFAULT_LINT_TIMEOUT_MS;
+  const timeout = request.lintTimeout ?? DEFAULT_LINT_TIMEOUT_MS;
 
   const allErrors = [];
   const allChanged = [];
@@ -399,25 +263,34 @@ async function defaultLintVault(request = {}) {
 
   for (let i = 0; i < files.length; i += batchSize) {
     const chunk = files.slice(i, i + batchSize);
-    const args = [lintScript, '--vault', vaultPath, ...(dryRun ? ['--check'] : []), ...chunk];
-    let raw;
-    try {
-      raw = spawnFn(nodePath, args, {
-        encoding: 'utf8',
-        timeout,
-        windowsHide: true,
-        env: request.env || process.env,
-      });
-    } catch (err) {
+    const args = [lintScript, '--vault', vaultPath, ...(dryRun ? ['--check'] : []), '--json', ...chunk];
+    const r = processLib.runSync(nodePath, args, {
+      encoding: 'utf8',
+      timeout,
+      env: request.env || process.env,
+      spawnSync: request.spawnSync,
+    });
+    if (r.error) {
       sawFailure = true;
-      allErrors.push({ path: null, message: err && err.message ? err.message : String(err) });
+      allErrors.push({ path: null, message: cliLib.errorText(r.error) });
       continue;
     }
+    // Preferred: the --json contract ({considered, changed, errors, version}).
+    let json = null;
+    try { json = JSON.parse(String(r.stdout || '').trim()); } catch { json = null; }
+    if (json && Array.isArray(json.changed) && Array.isArray(json.errors)) {
+      allChanged.push(...json.changed.map(String));
+      for (const e of json.errors) allErrors.push(normalizeLintError(e, vaultPath));
+      if (r.status === 1) sawCheckChanges = true;
+      else if (r.status !== 0) sawFailure = true;
+      continue;
+    }
+    // Fallback for an older lint.cjs without --json: scrape the human lines.
     const normalized = normalizeLintResult({
-      status: raw && raw.error ? 2 : (raw ? raw.status : 2),
-      stdout: raw && raw.stdout ? String(raw.stdout) : '',
-      stderr: raw && raw.stderr ? String(raw.stderr) : '',
-      error: raw && raw.error ? raw.error : null,
+      status: r.status < 0 ? 2 : r.status,
+      stdout: r.stdout || '',
+      stderr: r.stderr || '',
+      error: r.error || null,
     }, vaultPath);
     if (normalized.out) outChunks.push(normalized.out);
     allChanged.push(...normalized.changed);
@@ -433,34 +306,20 @@ async function defaultLintVault(request = {}) {
     changed: allChanged,
   };
 }
-const lintVaultWithHeadlessLinter = defaultLintVault;
-
-async function invokeLint(lintFn, context) {
-  // Documented injected shape: lint({ vault, files, dryRun, ... }).
-  // Also accept lint(vault, files, opts) for simple fakes.
-  if (lintFn.length >= 2) return lintFn(context.vault, context.files, context);
-  return lintFn(context);
-}
 
 // ---------------------------------------------------------------------------
 // One-shot `ob sync` (never --continuous)
 // ---------------------------------------------------------------------------
 async function runObSync(vault, opts = {}) {
   const args = ['sync', '--path', vault.path];
-  let raw;
-  if (typeof opts.runObSync === 'function') {
-    raw = await opts.runObSync(vault, opts);
-  } else if (typeof opts.runSync === 'function') {
-    raw = await opts.runSync('ob', args, { timeout: opts.syncTimeout ?? DEFAULT_SYNC_TIMEOUT_MS });
-  } else {
-    const runner = opts.run || common.run;
-    raw = await runner('ob', args, { timeout: opts.syncTimeout ?? DEFAULT_SYNC_TIMEOUT_MS });
-  }
-  const normalized = normalizeRunResult(raw);
+  const runner = opts.run || common.run;
+  const raw = await runner('ob', args, { timeout: opts.syncTimeout ?? DEFAULT_SYNC_TIMEOUT_MS });
+  const normalized = processLib.normalizeRunResult(raw);
+  const out = normalized.out || (normalized.error ? cliLib.errorText(normalized.error) : '');
   return {
     status: normalized.status,
     ok: normalized.status === 0,
-    out: redactSyncOutput(normalized.out, opts),
+    out: redactSyncOutput(out, opts),
     command: ['ob', ...args],
   };
 }
@@ -471,20 +330,12 @@ async function runObSync(vault, opts = {}) {
 function resolveVaults(cfg, filter) {
   const all = (cfg && Array.isArray(cfg.vaults)) ? cfg.vaults : [];
   if (!filter) {
-    if (!all.length) throw new Error(common.NO_VAULTS_MESSAGE);
+    if (!all.length) throw new Error(configLib.NO_VAULTS_MESSAGE);
     return all;
   }
-  const wanted = String(filter);
-  const wantedLower = wanted.toLowerCase();
-  const isPathArg = path.isAbsolute(wanted);
-  const match = all.find((v) => v.folder === wanted)
-    || all.find((v) => v.remoteVault === wanted)
-    || all.find((v) => v.path && path.resolve(v.path) === (isPathArg ? path.resolve(wanted) : null))
-    || all.find((v) => String(v.folder || '').toLowerCase() === wantedLower)
-    || all.find((v) => String(v.remoteVault || '').toLowerCase() === wantedLower)
-    || all.find((v) => (v.path ? path.basename(String(v.path)).toLowerCase() === wantedLower : false));
+  const match = configLib.findVaultByName(cfg, String(filter));
   if (!match) {
-    throw new Error(`vault "${wanted}" is not configured (see config/sync.config.local.example.json)`);
+    throw new Error(`vault "${filter}" is not configured (see config/sync.config.local.example.json)`);
   }
   return [match];
 }
@@ -507,7 +358,7 @@ async function processVault(vault, ctx) {
     dryRun: Boolean(ctx.dryRun),
   };
 
-  const lock = acquireLock(vault, { stateDir: ctx.stateDir, now: ctx.now, ...ctx.lockOpts });
+  const lock = acquireLock(vault, { stateDir: ctx.stateDir, now: ctx.now, isProcessAlive: ctx.isProcessAlive });
   if (!lock.acquired) {
     result.status = 'skipped-locked';
     result.skipped = true;
@@ -540,16 +391,15 @@ async function processVault(vault, ctx) {
       log.log(`lint-then-sync: ${label} linting ${files.length} changed note(s)${since === null ? ' (whole vault, first run)' : ` since ${new Date(since).toISOString()}`}${ctx.dryRun ? ' (dry-run check)' : ''}`);
       let lintResult;
       try {
-        const raw = await invokeLint(ctx.lint, {
+        const raw = await ctx.lint({
           vault,
           vaultPath: vault.path,
           files,
-          absoluteFiles: files,
           dryRun: Boolean(ctx.dryRun),
           env: ctx.env,
           nodePath: ctx.nodePath,
-          lintScriptPath: ctx.lintScriptPath,
-          spawnLint: ctx.spawnLint,
+          lintScript: ctx.lintScript,
+          spawnSync: ctx.spawnSync,
           lintTimeout: ctx.lintTimeout,
           lintBatchSize: ctx.lintBatchSize,
         });
@@ -558,7 +408,7 @@ async function processVault(vault, ctx) {
         lintResult = {
           status: 2,
           out: '',
-          errors: [{ path: null, message: err && err.message ? err.message : String(err) }],
+          errors: [{ path: null, message: cliLib.errorText(err) }],
           changed: [],
         };
       }
@@ -593,7 +443,7 @@ async function processVault(vault, ctx) {
       sync = {
         status: -1,
         ok: false,
-        out: redactSyncOutput(err && err.message ? err.message : String(err), ctx),
+        out: redactSyncOutput(cliLib.errorText(err), ctx),
         command: ['ob', 'sync', '--path', vault.path],
       };
     }
@@ -618,7 +468,7 @@ async function processVault(vault, ctx) {
     try {
       saveState(ctx.stateFile, ctx.stateMap);
     } catch (err) {
-      log.warn(`lint-then-sync: ${label} sync succeeded but state was not saved: ${err && err.message ? err.message : String(err)}`);
+      log.warn(`lint-then-sync: ${label} sync succeeded but state was not saved: ${cliLib.errorText(err)}`);
     }
     log.log(`lint-then-sync: ${label} sync ok; recorded ${new Date(startedAtMs).toISOString()}`);
     result.status = 'ok';
@@ -630,11 +480,10 @@ async function processVault(vault, ctx) {
 }
 
 async function runLintThenSync(opts = {}) {
-  const cfg = opts.cfg || opts.config
-    || (typeof opts.loadConfig === 'function' ? opts.loadConfig() : common.loadConfig(opts.configOpts || {}));
+  const cfg = opts.cfg || configLib.loadConfig({});
   const vaults = Array.isArray(opts.vaults)
     ? opts.vaults.map((v) => ({ sync: {}, ...v }))
-    : resolveVaults(cfg, opts.vault || opts.vaultFolder || opts.filter);
+    : resolveVaults(cfg, opts.vault);
 
   const stateDir = opts.stateDir || common.BASE;
   const stateFile = opts.stateFile || path.join(stateDir, DEFAULT_STATE_FILENAME);
@@ -642,18 +491,25 @@ async function runLintThenSync(opts = {}) {
   if (opts.state && typeof opts.state === 'object') {
     Object.assign(stateMap, normalizeStateMap(opts.state.vaults ? opts.state : { vaults: opts.state }));
   }
-  const logger = makeLogger(opts);
   const ctx = {
-    ...opts,
     cfg,
     stateDir,
     stateFile,
     stateMap,
-    logger,
+    logger: cliLib.createLogger(opts),
     now: typeof opts.now === 'function' ? opts.now : () => Date.now(),
     lint: opts.lint || defaultLintVault,
     dryRun: Boolean(opts.dryRun),
-    lockOpts: opts.lockOpts || opts,
+    run: opts.run,
+    syncTimeout: opts.syncTimeout,
+    env: opts.env,
+    secretsToRedact: opts.secretsToRedact,
+    nodePath: opts.nodePath,
+    lintScript: opts.lintScript,
+    spawnSync: opts.spawnSync,
+    lintTimeout: opts.lintTimeout,
+    lintBatchSize: opts.lintBatchSize,
+    isProcessAlive: opts.isProcessAlive,
   };
 
   const results = [];
@@ -665,25 +521,21 @@ async function runLintThenSync(opts = {}) {
     ok: exitCode === 0,
     exitCode,
     results,
-    vaults: results,
     stateFile,
     stateDir,
   };
 }
-const lintThenSync = runLintThenSync;
 
 async function main(argv = process.argv.slice(2), opts = {}) {
   let parsed;
   try {
     parsed = parseArgs(argv);
   } catch (err) {
-    const logger = makeLogger(opts);
-    logger.error(`lint-then-sync: ${err && err.message ? err.message : String(err)}\n${usage()}`);
+    cliLib.createLogger(opts).error(`lint-then-sync: ${cliLib.errorText(err)}\n${usage()}`);
     return 2;
   }
   if (parsed.help) {
-    const logger = makeLogger(opts);
-    logger.log(usage());
+    cliLib.createLogger(opts).log(usage());
     return 0;
   }
   try {
@@ -694,53 +546,42 @@ async function main(argv = process.argv.slice(2), opts = {}) {
     });
     return res.exitCode;
   } catch (err) {
-    const logger = makeLogger(opts);
-    logger.error(redactSyncOutput(`lint-then-sync: ${err && err.message ? err.message : String(err)}`, opts));
+    cliLib.createLogger(opts).error(redactSyncOutput(`lint-then-sync: ${cliLib.errorText(err)}`, opts));
     return 2;
   }
 }
 
 if (require.main === module) {
   main().then((code) => { process.exitCode = code; }, (err) => {
-    console.error(err && err.message ? err.message : String(err));
+    console.error(cliLib.errorText(err));
     process.exitCode = 2;
   });
 }
 
 module.exports = {
-  REPO_ROOT,
   DEFAULT_STATE_FILENAME,
   DEFAULT_LINT_SCRIPT,
   parseArgs,
-  parseCliArgs,
   usage,
   toMs,
   collectVaultNotes,
-  getVaultNotes: collectVaultNotes,
   selectChangedNotes,
-  changedNotesSince,
   toVaultRel,
   stateKeyForVault,
   loadState,
-  readState: loadState,
   saveState,
-  writeState: saveState,
   normalizeStateMap,
   lockPathForVault,
   parseLockPid,
   isProcessAlive,
   acquireLock,
-  tryAcquireLock,
   parseLintOutput,
-  parseLintErrors,
   normalizeLintResult,
   defaultLintVault,
-  lintVaultWithHeadlessLinter,
   runObSync,
   resolveVaults,
   processVault,
   runLintThenSync,
-  lintThenSync,
   main,
   redactSyncOutput,
   secretValuesToRedact,
