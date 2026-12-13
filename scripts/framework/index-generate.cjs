@@ -20,8 +20,12 @@
 // bullet: title falls back to its first heading, then its file name, and
 // the status/description parts are omitted when absent. Notes are listed
 // from the vault's framework config scope: configured folders, honoring
-// `ignore` globs, never dot-paths and never an index.md. Sorted by title,
-// case-insensitively, then by path.
+// `ignore` globs, never dot-paths and never an index.md. Each index lists
+// its immediate notes plus its immediate subfolders (linked as `name/`,
+// with the recursive in-scope note count). Every subfolder holding
+// in-scope notes gets its own generated index, recursively; subfolders
+// with none (empty, media-only, or ignored) are skipped entirely.
+// Sorted by title, case-insensitively, then by path.
 //
 // The root index.md gets the same treatment for its folders: the
 // `## Subdirectories` bullet list is generated from the configured
@@ -92,19 +96,19 @@ function prettyFolder(folder) {
   return joined ? joined.charAt(0).toUpperCase() + joined.slice(1) : folder;
 }
 
-// The entries for one folder: every in-scope note under it.
-function buildEntries(vaultDir, config, folderSpec, opts = {}) {
+// Every in-scope note under one configured folder, at any depth, parsed
+// once: { rel (vault-relative), title, statusLabel, description }.
+function collectFolderNotes(vaultDir, config, folderSpec, opts = {}) {
   const readFile = opts.readFile || ((abs) => fs.readFileSync(abs, 'utf8'));
   const listNotes = opts.listNotes || vaultFiles.collectVaultMd;
   const ignoreRes = config.ignore.map(check.globToRegExp);
-  const entries = [];
+  const notes = [];
   for (const abs of listNotes(vaultDir)) {
     const rel = vaultFiles.toVaultRel(vaultDir, abs);
     const folder = folderOf(config, rel);
     if (!folder || folder.folder !== folderSpec.folder) continue;
     if (path.posix.basename(rel).toLowerCase() === 'index.md') continue;
     if (ignoreRes.some((re) => re.test(rel))) continue;
-    const relInFolder = rel.slice(folder.folder.length + 1);
     let text = '';
     try { text = readFile(abs); } catch { text = ''; }
     const note = readNote(text);
@@ -114,18 +118,73 @@ function buildEntries(vaultDir, config, folderSpec, opts = {}) {
       ? fm.title
       : heading && isNonEmptyString(heading.text)
         ? heading.text
-        : path.posix.basename(relInFolder, '.md');
+        : path.posix.basename(rel, '.md');
     const statusParts = [fm[config.statusField], fm.outcome].filter(isNonEmptyString);
-    entries.push({
+    notes.push({
+      rel,
       title,
-      rel: relInFolder,
       statusLabel: statusParts.join(', '),
       description: isNonEmptyString(fm.description) ? collapseWs(fm.description) : '',
+    });
+  }
+  return notes;
+}
+
+// The entries for one indexed folder (`indexedRel`, vault-relative):
+// its immediate notes, plus one entry per immediate subfolder that
+// holds in-scope notes (recursive count as the description, linked as
+// `name/`). Deeper notes appear only in their own folder's index.
+function entriesForFolder(notes, indexedRel) {
+  const prefix = `${indexedRel}/`;
+  const entries = [];
+  const subCounts = new Map();
+  for (const note of notes) {
+    if (!note.rel.startsWith(prefix)) continue;
+    const rest = note.rel.slice(prefix.length);
+    const slash = rest.indexOf('/');
+    if (slash < 0) {
+      entries.push({
+        title: note.title,
+        rel: rest,
+        statusLabel: note.statusLabel,
+        description: note.description,
+      });
+    } else {
+      const name = rest.slice(0, slash);
+      subCounts.set(name, (subCounts.get(name) || 0) + 1);
+    }
+  }
+  for (const [name, count] of subCounts) {
+    entries.push({
+      title: `${name}/`,
+      rel: `${name}/`,
+      statusLabel: '',
+      description: count === 1 ? '1 note' : `${count} notes`,
     });
   }
   entries.sort((a, b) => byString(a.title.toLowerCase(), b.title.toLowerCase())
     || byString(a.rel.toLowerCase(), b.rel.toLowerCase()));
   return entries;
+}
+
+// Every folder that needs an index under one configured folder: the
+// folder itself plus each ancestor directory (below the configured
+// folder) of an in-scope note. Shallowest first.
+function indexedFoldersFor(notes, configuredFolder) {
+  const found = new Set([configuredFolder]);
+  for (const note of notes) {
+    const parts = note.rel.split('/');
+    for (let i = configuredFolder.split('/').length + 1; i < parts.length; i += 1) {
+      found.add(parts.slice(0, i).join('/'));
+    }
+  }
+  return [...found].sort((a, b) => (a.split('/').length - b.split('/').length)
+    || byString(a.toLowerCase(), b.toLowerCase()));
+}
+
+// The entries for a configured folder's own index.
+function buildEntries(vaultDir, config, folderSpec, opts = {}) {
+  return entriesForFolder(collectFolderNotes(vaultDir, config, folderSpec, opts), folderSpec.folder);
 }
 
 function regionLines(entries) {
@@ -239,12 +298,15 @@ function generateVault(vaultDir, opts = {}) {
   if (!config) return { configured: false, folders: [], root: null };
   const results = [];
   for (const folderSpec of config.folders) {
-    const entries = buildEntries(vaultDir, config, folderSpec, opts);
-    const indexRel = `${folderSpec.folder}/index.md`;
-    let existing = null;
-    try { existing = fs.readFileSync(path.join(vaultDir, ...indexRel.split('/')), 'utf8'); } catch { existing = null; }
-    const next = applyToIndexText(existing, entries, folderSpec.folder);
-    results.push({ folder: folderSpec.folder, indexRel, ...processIndexFile(vaultDir, indexRel, next, opts) });
+    const notes = collectFolderNotes(vaultDir, config, folderSpec, opts);
+    for (const indexedRel of indexedFoldersFor(notes, folderSpec.folder)) {
+      const entries = entriesForFolder(notes, indexedRel);
+      const indexRel = `${indexedRel}/index.md`;
+      let existing = null;
+      try { existing = fs.readFileSync(path.join(vaultDir, ...indexRel.split('/')), 'utf8'); } catch { existing = null; }
+      const next = applyToIndexText(existing, entries, indexedRel);
+      results.push({ folder: indexedRel, indexRel, ...processIndexFile(vaultDir, indexRel, next, opts) });
+    }
   }
   let rootExisting = null;
   try { rootExisting = fs.readFileSync(path.join(vaultDir, 'index.md'), 'utf8'); } catch { rootExisting = null; }
@@ -342,6 +404,9 @@ module.exports = {
   entryLine,
   renderEntries,
   buildEntries,
+  collectFolderNotes,
+  entriesForFolder,
+  indexedFoldersFor,
   buildFolderEntries,
   applyToIndexText,
   applyRootIndexText,
