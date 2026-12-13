@@ -23,6 +23,14 @@
 // `ignore` globs, never dot-paths and never an index.md. Sorted by title,
 // case-insensitively, then by path.
 //
+// The root index.md gets the same treatment for its folders: the
+// `## Subdirectories` bullet list is generated from the configured
+// folders (alphabetical, with each folder's config `description` when
+// present), between the same markers. Bootstrap replaces the legacy
+// list under that heading up to the next `## ` heading; a missing root
+// index is created as a minimal OKF skeleton. Everything else in the
+// root index (intro prose, Bases views, operations links) is preserved.
+//
 // Usage:
 //   node index-generate.cjs [--vault <dir|name>] [--all] [--check]
 // Exit codes: 0 ok (and, with --check, nothing stale), 1 stale (--check
@@ -124,6 +132,39 @@ function regionLines(entries) {
   return [START_MARKER, ...renderEntries(entries), END_MARKER];
 }
 
+// Root-index entries: one per configured folder, alphabetical by folder.
+function buildFolderEntries(config) {
+  return [...config.folders]
+    .sort((a, b) => byString(a.folder.toLowerCase(), b.folder.toLowerCase()))
+    .map((f) => ({
+      title: prettyFolder(f.folder),
+      rel: `${f.folder}/`,
+      statusLabel: '',
+      description: isNonEmptyString(f.description) ? collapseWs(f.description) : '',
+    }));
+}
+
+// Replace the marked region in `lines`. Returns the new lines, or null
+// when there are no markers. Throws on malformed markers.
+function replaceMarkedRegion(lines, region, label) {
+  const starts = [];
+  const ends = [];
+  lines.forEach((line, i) => {
+    if (line.trim() === START_MARKER) starts.push(i);
+    if (line.trim() === END_MARKER) ends.push(i);
+  });
+  if (starts.length === 0 && ends.length === 0) return null;
+  if (starts.length === 1 && ends.length === 1 && starts[0] < ends[0]) {
+    return [...lines.slice(0, starts[0]), ...region, ...lines.slice(ends[0] + 1)];
+  }
+  throw new Error(
+    `${label}: malformed generated-index markers `
+    + `(${starts.length} start, ${ends.length} end); fix the markers by hand, then re-run`,
+  );
+}
+
+const finishText = (lines) => `${lines.join('\n').replace(/\s+$/, '')}\n`;
+
 // The new index text for one folder. `existing` is null when index.md does
 // not exist yet. Output is LF throughout with one trailing newline.
 function applyToIndexText(existing, entries, folder) {
@@ -132,57 +173,88 @@ function applyToIndexText(existing, entries, folder) {
     return [`# ${prettyFolder(folder)}`, '', '## Files', '', ...region, ''].join('\n');
   }
   const lines = String(existing).replace(/\r\n?/g, '\n').split('\n');
-  const starts = [];
-  const ends = [];
-  lines.forEach((line, i) => {
-    if (line.trim() === START_MARKER) starts.push(i);
-    if (line.trim() === END_MARKER) ends.push(i);
-  });
-  let out;
-  if (starts.length === 1 && ends.length === 1 && starts[0] < ends[0]) {
-    out = [...lines.slice(0, starts[0]), ...region, ...lines.slice(ends[0] + 1)];
-  } else if (starts.length === 0 && ends.length === 0) {
-    const filesAt = lines.findIndex((line) => /^##\s+Files\s*$/.test(line));
-    if (filesAt >= 0) {
-      // Bootstrap: everything after the Files heading was the legacy list.
-      out = [...lines.slice(0, filesAt + 1), '', ...region];
-    } else {
-      const head = lines.join('\n').replace(/\s+$/, '').split('\n');
-      out = [...head, '', '## Files', '', ...region];
-    }
-  } else {
-    throw new Error(
-      `${folder}/index.md: malformed generated-index markers `
-      + `(${starts.length} start, ${ends.length} end); fix the markers by hand, then re-run`,
-    );
+  const marked = replaceMarkedRegion(lines, region, `${folder}/index.md`);
+  if (marked) return finishText(marked);
+  const filesAt = lines.findIndex((line) => /^##\s+Files\s*$/.test(line));
+  if (filesAt >= 0) {
+    // Bootstrap: everything after the Files heading was the legacy list.
+    return finishText([...lines.slice(0, filesAt + 1), '', ...region]);
   }
-  return `${out.join('\n').replace(/\s+$/, '')}\n`;
+  const head = lines.join('\n').replace(/\s+$/, '').split('\n');
+  return finishText([...head, '', '## Files', '', ...region]);
+}
+
+// The new root index text: the folder entries under
+// `## Subdirectories`. Unlike a folder index, bootstrap replaces only
+// up to the next `## ` heading, preserving the rest of the root index
+// (Bases views, operations links). `existing` null creates a minimal
+// OKF skeleton named from the vault directory.
+function applyRootIndexText(existing, folderEntries, vaultName) {
+  const region = regionLines(folderEntries);
+  if (existing === null || existing === undefined) {
+    return [
+      '---', 'okf_version: "0.1"', '---', '',
+      `# ${prettyFolder(vaultName)}`, '',
+      '## Subdirectories', '', ...region, '',
+    ].join('\n');
+  }
+  const lines = String(existing).replace(/\r\n?/g, '\n').split('\n');
+  const marked = replaceMarkedRegion(lines, region, 'index.md');
+  if (marked) return finishText(marked);
+  const subAt = lines.findIndex((line) => /^##\s+Subdirectories\s*$/.test(line));
+  if (subAt >= 0) {
+    let nextAt = -1;
+    for (let i = subAt + 1; i < lines.length; i += 1) {
+      if (/^##\s+/.test(lines[i])) { nextAt = i; break; }
+    }
+    const head = [...lines.slice(0, subAt + 1), '', ...region];
+    return finishText(nextAt >= 0 ? [...head, '', ...lines.slice(nextAt)] : head);
+  }
+  const head = lines.join('\n').replace(/\s+$/, '').split('\n');
+  return finishText([...head, '', '## Subdirectories', '', ...region]);
+}
+
+// Write one index file when its generated text differs (unless
+// checkOnly). Returns { created, changed }.
+function processIndexFile(vaultDir, indexRel, next, opts = {}) {
+  const indexAbs = path.join(vaultDir, ...indexRel.split('/'));
+  let existing = null;
+  try { existing = fs.readFileSync(indexAbs, 'utf8'); } catch { existing = null; }
+  const normalizedExisting = existing === null ? null : existing.replace(/\r\n?/g, '\n');
+  const changed = normalizedExisting !== next;
+  if (changed && !opts.checkOnly) {
+    fs.mkdirSync(path.dirname(indexAbs), { recursive: true });
+    fs.writeFileSync(indexAbs, next, 'utf8');
+  }
+  return { created: existing === null, changed };
 }
 
 // Regenerate (or, with checkOnly, only report) every configured folder
-// index in one vault. Returns { configured, folders: [{ folder, indexRel,
-// created, changed }] }. A vault without a framework config is a no-op.
-// Throws on an invalid config or malformed markers.
+// index plus the root index's folder list in one vault. Returns
+// { configured, folders: [{ folder, indexRel, created, changed }],
+// root: { indexRel, created, changed } }. A vault without a framework
+// config is a no-op. Throws on an invalid config or malformed markers.
 function generateVault(vaultDir, opts = {}) {
   const config = opts.config || frameworkConfig.loadFrameworkConfig(vaultDir);
-  if (!config) return { configured: false, folders: [] };
+  if (!config) return { configured: false, folders: [], root: null };
   const results = [];
   for (const folderSpec of config.folders) {
     const entries = buildEntries(vaultDir, config, folderSpec, opts);
-    const indexAbs = path.join(vaultDir, ...`${folderSpec.folder}/index.md`.split('/'));
     const indexRel = `${folderSpec.folder}/index.md`;
     let existing = null;
-    try { existing = fs.readFileSync(indexAbs, 'utf8'); } catch { existing = null; }
+    try { existing = fs.readFileSync(path.join(vaultDir, ...indexRel.split('/')), 'utf8'); } catch { existing = null; }
     const next = applyToIndexText(existing, entries, folderSpec.folder);
-    const normalizedExisting = existing === null ? null : existing.replace(/\r\n?/g, '\n');
-    const changed = normalizedExisting !== next;
-    if (changed && !opts.checkOnly) {
-      fs.mkdirSync(path.dirname(indexAbs), { recursive: true });
-      fs.writeFileSync(indexAbs, next, 'utf8');
-    }
-    results.push({ folder: folderSpec.folder, indexRel, created: existing === null, changed });
+    results.push({ folder: folderSpec.folder, indexRel, ...processIndexFile(vaultDir, indexRel, next, opts) });
   }
-  return { configured: true, folders: results };
+  let rootExisting = null;
+  try { rootExisting = fs.readFileSync(path.join(vaultDir, 'index.md'), 'utf8'); } catch { rootExisting = null; }
+  const rootNext = applyRootIndexText(
+    rootExisting,
+    buildFolderEntries(config),
+    path.basename(path.resolve(vaultDir)),
+  );
+  const root = { indexRel: 'index.md', ...processIndexFile(vaultDir, 'index.md', rootNext, opts) };
+  return { configured: true, folders: results, root };
 }
 
 function parseArgs(argv) {
@@ -241,7 +313,8 @@ async function main(argv = process.argv.slice(2), ctx = {}, opts = {}) {
       continue;
     }
     let changedCount = 0;
-    for (const f of res.folders) {
+    const allIndexes = res.root ? [...res.folders, res.root] : res.folders;
+    for (const f of allIndexes) {
       if (!f.changed) {
         if (!args.all) log(`${target.label ? `${target.label} ` : ''}${f.indexRel}: ok`);
         continue;
@@ -250,7 +323,7 @@ async function main(argv = process.argv.slice(2), ctx = {}, opts = {}) {
       const verb = args.check ? 'stale' : f.created ? 'created' : 'updated';
       log(`${target.label ? `${target.label} ` : ''}${f.indexRel}: ${verb}`);
     }
-    const summary = `${target.label ? `${target.label} ` : ''}index: ${res.folders.length} folder index(es), ${changedCount} changed`;
+    const summary = `${target.label ? `${target.label} ` : ''}index: ${allIndexes.length} index(es), ${changedCount} changed`;
     log(summary);
     if (args.check && changedCount > 0) worst = Math.max(worst, 1);
   }
@@ -269,7 +342,9 @@ module.exports = {
   entryLine,
   renderEntries,
   buildEntries,
+  buildFolderEntries,
   applyToIndexText,
+  applyRootIndexText,
   generateVault,
   parseArgs,
   runVault,

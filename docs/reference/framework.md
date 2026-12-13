@@ -41,7 +41,7 @@ The checker skips all other files.
 | `enforce` | No | `"report"` (default) or `"block"`. Controls only the agent hook. |
 | `statusField` | No | The frontmatter field that holds the status. Default `"status"`. |
 | `statuses` | Yes | Every status that a note can have. |
-| `folders` | Yes | An object. Each key is a vault-relative folder. Each value has `statuses` (the statuses allowed in that folder) and, optionally, `type` (the frontmatter `type` that each note in the folder must have). |
+| `folders` | Yes | An object. Each key is a vault-relative folder. Each value has `statuses` (the statuses allowed in that folder) and, optionally, `type` (the frontmatter `type` that each note in the folder must have) and `description` (a one-line summary of the folder, shown in the root index's generated subdirectory list). |
 | `ignore` | No | Glob patterns of vault-relative paths to skip. `**` matches across folders. `*` matches in one folder. |
 | `fields` | No | An object. Each key is a frontmatter field. Each value has one or more of `values` (the allowed values), `"format": "date"` (`YYYY-MM-DD`, an ISO timestamp is also correct), and `"link": true` (the value must point to a note in the vault). |
 | `rules` | No | A list. Each rule has `when` and one or both of `requireFields` and `requireSections`. |
@@ -87,7 +87,7 @@ Everything outside the markers (the folder definition, any Bases status views, t
 - **Malformed markers fail loudly.** A start marker without its end (or duplicates) makes `index:generate`/`index:check` exit 2. Folders already processed in that vault keep their updates; later folders are skipped this run. Fix the markers by hand, then re-run. The agent hook catches the same error, reports `index: <reason>` on stderr, and never blocks.
 - **When it runs.** After every agent note edit (post-edit, following the Linter and framework pass) and at agent stop, for the edited note's vault only when the vault has a framework config. By hand after edits made directly in Obsidian: `mise run index:generate -- --vault <name>`. `index:check` reports drift (exit 1) without writing, for audits and CI.
 
-The root `index.md` of a vault is not generated: its subdirectory descriptions are definitional prose, and its Bases views already render from frontmatter.
+The root `index.md` gets the same treatment for its folders. Its `## Subdirectories` list is generated between the same markers: one bullet per configured folder, alphabetical, as `- [Folder](folder/) - description` using the folder's config `description` (omitted when a folder has none). Bootstrap replaces the legacy list under that heading up to the next `## ` heading, preserving the rest of the root index (Bases views, operations links); a missing root index is created as a minimal OKF skeleton (`okf_version` frontmatter, a heading from the vault directory name, then the marked list). The hook and the `index:*` tasks maintain it together with the folder indexes, and `index:check` counts it as one of the indexes it verifies.
 
 ## Output
 

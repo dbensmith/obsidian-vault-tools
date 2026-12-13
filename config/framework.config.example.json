@@ -4,11 +4,11 @@
   "statusField": "status",
   "statuses": ["captured", "investigating", "unproven", "proven", "archived", "superseded"],
   "folders": {
-    "investigations": { "type": "Investigation", "statuses": ["captured", "investigating", "archived", "superseded"] },
-    "tutorials": { "type": "Tutorial", "statuses": ["unproven", "proven", "superseded"] },
-    "how-to-guides": { "type": "How-to guide", "statuses": ["unproven", "proven", "superseded"] },
-    "reference": { "type": "Reference", "statuses": ["unproven", "proven", "superseded"] },
-    "explanations": { "type": "Explanation", "statuses": ["unproven", "proven", "superseded"] }
+    "investigations": { "type": "Investigation", "description": "Open problems and closed investigations kept as evidence.", "statuses": ["captured", "investigating", "archived", "superseded"] },
+    "tutorials": { "type": "Tutorial", "description": "Learning-oriented step-by-step lessons for onboarding.", "statuses": ["unproven", "proven", "superseded"] },
+    "how-to-guides": { "type": "How-to guide", "description": "Practical step-by-step guides to solve specific real-world tasks.", "statuses": ["unproven", "proven", "superseded"] },
+    "reference": { "type": "Reference", "description": "Objective descriptions of systems, configurations, schemas, and conventions.", "statuses": ["unproven", "proven", "superseded"] },
+    "explanations": { "type": "Explanation", "description": "Discussions, assessments, and design context.", "statuses": ["unproven", "proven", "superseded"] }
   },
   "ignore": ["**/index.md"],
   "fields": {
