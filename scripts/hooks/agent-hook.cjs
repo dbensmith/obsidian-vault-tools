@@ -136,7 +136,8 @@ function defaultRunIndex({ vaultDir } = {}) {
   const indexGenerate = require('../framework/index-generate.cjs');
   const result = indexGenerate.generateVault(vaultDir);
   if (!result.configured) return null;
-  return { changed: result.folders.filter((f) => f.changed).map((f) => f.indexRel) };
+  const all = result.root ? [...result.folders, result.root] : result.folders;
+  return { changed: all.filter((f) => f.changed).map((f) => f.indexRel) };
 }
 
 function ensureTrailingNewline(s) {

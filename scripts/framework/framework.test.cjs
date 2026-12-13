@@ -91,6 +91,8 @@ describe('framework config', () => {
     assert.equal(cfg.enforce, 'report');
     assert.equal(cfg.statusField, 'status');
     assert.equal(cfg.folders.length, 5);
+    assert.equal(cfg.folders.find((f) => f.folder === 'reference').description,
+      'Objective descriptions of systems, configurations, schemas, and conventions.');
     assert.equal(cfg.rules.length, 3);
   });
 
@@ -104,6 +106,7 @@ describe('framework config', () => {
     bad((c) => { c.enforce = 'warn'; }, /enforce: expected one of report, block/);
     bad((c) => { c.version = 2; }, /only version 1/);
     bad((c) => { c.folders.reference.statuses = ['done']; }, /unknown status "done"/);
+    bad((c) => { c.folders.reference.description = '  '; }, /folders\.reference\.description: expected a non-empty string/);
     bad((c) => { c.rules[0].when.status = 'verified'; }, /unknown status "verified"/);
     bad((c) => { c.rules[0].when.folder = 'notes'; }, /"notes" is not a configured folder/);
     bad((c) => { c.rules.push({ when: {} }); }, /needs requireFields or requireSections/);

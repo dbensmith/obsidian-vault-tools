@@ -134,6 +134,67 @@ describe('index text application', () => {
   });
 });
 
+describe('root index folders', () => {
+  it('builds alphabetical folder bullets from config descriptions', () => {
+    assert.deepEqual(indexGen.renderEntries(indexGen.buildFolderEntries(cfg())), [
+      '- [Explanations](explanations/) - Discussions, assessments, and design context.',
+      '- [How-to guides](how-to-guides/) - Practical step-by-step guides to solve specific real-world tasks.',
+      '- [Investigations](investigations/) - Open problems and closed investigations kept as evidence.',
+      '- [Reference](reference/) - Objective descriptions of systems, configurations, schemas, and conventions.',
+      '- [Tutorials](tutorials/) - Learning-oriented step-by-step lessons for onboarding.',
+    ]);
+  });
+
+  it('omits the description when a folder has none', async () => {
+    await withTmpDir('index-gen-root-nodesc-', (dir) => {
+      vaultWithConfig(dir, (raw) => { delete raw.folders.reference.description; });
+      const config = frameworkConfig.loadFrameworkConfig(dir);
+      const lines = indexGen.renderEntries(indexGen.buildFolderEntries(config));
+      assert.ok(lines.includes('- [Reference](reference/)'));
+    });
+  });
+
+  it('bootstraps markers under ## Subdirectories, preserving later sections', () => {
+    const entries = indexGen.buildFolderEntries(cfg());
+    const existing = [
+      '# Home Operations Knowledge Base', '',
+      '## Subdirectories', '',
+      '- [Tutorials](tutorials/) - Learning-oriented step-by-step lessons for onboarding.',
+      '- [Reference](reference/) - Objective descriptions of systems, configurations, schemas, and conventions.', '',
+      '## Open work', '', 'Bases stay.', '',
+    ].join('\n');
+    const next = indexGen.applyRootIndexText(existing, entries, 'home-ops');
+    assert.match(next, /<!-- generated-index:start -->\n- \[Explanations\]\(explanations\/\)/);
+    assert.match(next, /## Open work\n\nBases stay\.\n$/);
+    assert.equal(next.split('- [Reference](reference/)').length - 1, 1, 'legacy bullet replaced, not kept');
+  });
+
+  it('creates an OKF skeleton root index when none exists', () => {
+    const next = indexGen.applyRootIndexText(null, indexGen.buildFolderEntries(cfg()), 'my-vault');
+    assert.match(next, /^---\nokf_version: "0\.1"\n---\n\n# My vault\n\n## Subdirectories\n/);
+    assert.match(next, /<!-- generated-index:start -->/);
+  });
+
+  it('generateVault creates and then idempotently maintains the root index', async () => {
+    await withTmpDir('index-gen-root-vault-', (dir) => {
+      vaultWithConfig(dir);
+      writeNote(dir, 'reference/alpha.md', note({ title: 'Alpha', status: 'unproven', description: 'First.' }));
+      const checked = indexGen.generateVault(dir, { checkOnly: true });
+      assert.equal(checked.root.changed, true);
+      assert.equal(fs.existsSync(path.join(dir, 'index.md')), false, 'checkOnly writes nothing');
+
+      const first = indexGen.generateVault(dir);
+      assert.equal(first.root.created, true);
+      const rootText = fs.readFileSync(path.join(dir, 'index.md'), 'utf8');
+      assert.match(rootText, /^- \[Reference\]\(reference\/\) - Objective descriptions/m);
+
+      const second = indexGen.generateVault(dir);
+      assert.equal(second.root.changed, false);
+      assert.equal(fs.readFileSync(path.join(dir, 'index.md'), 'utf8'), rootText);
+    });
+  });
+});
+
 describe('generateVault', () => {
   it('creates missing indexes, is idempotent, and honors checkOnly', async () => {
     await withTmpDir('index-gen-vault-', (dir) => {
@@ -160,7 +221,7 @@ describe('generateVault', () => {
   it('is a no-op for a vault without a framework config', async () => {
     await withTmpDir('index-gen-none-', (dir) => {
       writeNote(dir, 'reference/alpha.md', note({ title: 'Alpha', status: 'unproven' }));
-      assert.deepEqual(indexGen.generateVault(dir), { configured: false, folders: [] });
+      assert.deepEqual(indexGen.generateVault(dir), { configured: false, folders: [], root: null });
       assert.equal(fs.existsSync(path.join(dir, 'reference', 'index.md')), false);
     });
   });
@@ -185,11 +246,11 @@ describe('index CLI', () => {
 
       const made = await run(['--vault', dir]);
       assert.equal(made.code, 0);
-      assert.match(made.out, /index: 5 folder index\(es\), 5 changed/);
+      assert.match(made.out, /index: 6 index\(es\), 6 changed/);
 
       const clean = await run(['--vault', dir, '--check']);
       assert.equal(clean.code, 0);
-      assert.match(clean.out, /index: 5 folder index\(es\), 0 changed/);
+      assert.match(clean.out, /index: 6 index\(es\), 0 changed/);
 
       writeNote(dir, 'reference/beta.md', note({ title: 'Beta', status: 'proven', description: 'Second.' }));
       const staleAgain = await run(['--vault', dir, '--check']);

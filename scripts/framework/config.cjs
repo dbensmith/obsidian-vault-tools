@@ -82,11 +82,13 @@ function validateFrameworkConfig(raw, file = FRAMEWORK_CONFIG_REL) {
     const where = `folders.${name}`;
     const folder = normalizeFolder(name);
     if (!folder || folder.startsWith('..') || path.isAbsolute(folder)) v.fail(where, 'expected a vault-relative folder');
-    v.object(spec, where, ['type', 'statuses'], ['statuses']);
+    v.object(spec, where, ['type', 'statuses', 'description'], ['statuses']);
     if (spec.type !== undefined && !isNonEmptyString(spec.type)) v.fail(`${where}.type`, 'expected a non-empty string');
+    if (spec.description !== undefined && !isNonEmptyString(spec.description)) v.fail(`${where}.description`, 'expected a non-empty string');
     folders.push({
       folder,
       type: spec.type === undefined ? null : spec.type,
+      description: spec.description === undefined ? null : spec.description,
       statuses: knownStatus(v.strings(spec.statuses, `${where}.statuses`, { nonEmpty: true }), `${where}.statuses`),
     });
   }
