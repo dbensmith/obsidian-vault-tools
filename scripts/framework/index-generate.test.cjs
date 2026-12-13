@@ -60,7 +60,7 @@ describe('index entries', () => {
     });
   });
 
-  it('honors ignore globs, skips index.md itself, and links subfolder notes', async () => {
+  it('honors ignore globs, skips index.md itself, and lists subfolders instead of flattening', async () => {
     await withTmpDir('index-gen-scope-', (dir) => {
       vaultWithConfig(dir, (raw) => { raw.ignore = ['**/index.md', 'reference/skip-*.md']; });
       const config = frameworkConfig.loadFrameworkConfig(dir);
@@ -70,9 +70,53 @@ describe('index entries', () => {
       writeNote(dir, 'reference/sub/deep.md', note({ title: 'Deep', status: 'unproven', description: 'Deep note.' }));
       const reference = config.folders.find((f) => f.folder === 'reference');
       assert.deepEqual(indexGen.renderEntries(indexGen.buildEntries(dir, config, reference)), [
-        '- [Deep](sub/deep.md) (unproven) - Deep note.',
         '- [Keep](keep.md) (unproven) - Kept.',
+        '- [sub/](sub/) - 1 note',
       ]);
+    });
+  });
+
+  it('generates an index for every subfolder holding notes, recursively', async () => {
+    await withTmpDir('index-gen-tree-', (dir) => {
+      vaultWithConfig(dir);
+      writeNote(dir, 'reference/top.md', note({ title: 'Top', status: 'unproven', description: 'Top note.' }));
+      writeNote(dir, 'reference/a/one.md', note({ title: 'One', status: 'unproven', description: 'One note.' }));
+      writeNote(dir, 'reference/a/b/two.md', note({ title: 'Two', status: 'unproven', description: 'Two note.' }));
+      writeNote(dir, 'reference/a/b/three.md', note({ title: 'Three', status: 'unproven', description: 'Three note.' }));
+      fs.mkdirSync(path.join(dir, 'reference', 'attachments'), { recursive: true });
+
+      const res = indexGen.generateVault(dir);
+      const folders = res.folders.map((f) => f.folder);
+      assert.deepEqual(folders.filter((f) => f.startsWith('reference')), ['reference', 'reference/a', 'reference/a/b']);
+
+      const top = fs.readFileSync(path.join(dir, 'reference', 'index.md'), 'utf8');
+      assert.match(top, /^- \[Top\]\(top\.md\) \(unproven\) - Top note\.$/m);
+      assert.match(top, /^- \[a\/\]\(a\/\) - 3 notes$/m);
+      assert.doesNotMatch(top, /two\.md|three\.md|one\.md/);
+
+      const mid = fs.readFileSync(path.join(dir, 'reference', 'a', 'index.md'), 'utf8');
+      assert.match(mid, /^- \[One\]\(one\.md\) \(unproven\) - One note\.$/m);
+      assert.match(mid, /^- \[b\/\]\(b\/\) - 2 notes$/m);
+
+      const leaf = fs.readFileSync(path.join(dir, 'reference', 'a', 'b', 'index.md'), 'utf8');
+      assert.match(leaf, /^- \[Three\]\(three\.md\)/m);
+      assert.match(leaf, /^- \[Two\]\(two\.md\)/m);
+
+      assert.equal(fs.existsSync(path.join(dir, 'reference', 'attachments', 'index.md')), false);
+      assert.equal(indexGen.generateVault(dir).folders.some((f) => f.changed), false, 'idempotent');
+    });
+  });
+
+  it('skips ignored subfolders entirely (no entry, no index)', async () => {
+    await withTmpDir('index-gen-tree-ignored-', (dir) => {
+      vaultWithConfig(dir, (raw) => { raw.ignore = ['**/index.md', '**/*-artifacts/**']; });
+      writeNote(dir, 'reference/keep.md', note({ title: 'Keep', status: 'unproven', description: 'Kept.' }));
+      writeNote(dir, 'reference/dump-artifacts/hidden.md', note({ title: 'Hidden', status: 'unproven', description: 'Ignored.' }));
+      const res = indexGen.generateVault(dir);
+      assert.equal(res.folders.some((f) => f.folder.includes('artifacts')), false);
+      assert.equal(fs.existsSync(path.join(dir, 'reference', 'dump-artifacts', 'index.md')), false);
+      const top = fs.readFileSync(path.join(dir, 'reference', 'index.md'), 'utf8');
+      assert.doesNotMatch(top, /artifacts|Hidden/);
     });
   });
 
