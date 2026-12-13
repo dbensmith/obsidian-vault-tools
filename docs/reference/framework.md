@@ -1,6 +1,6 @@
 # Documentation framework checks
 
-The framework checker examines the metadata and structure of notes. It does not change notes. The Obsidian Linter stays the only formatter.
+The framework checker examines the metadata and structure of notes. It does not change notes. The Obsidian Linter stays the only formatter. One companion tool does write files: the folder index generator regenerates the marked `## Files` list in each configured folder's `index.md` from frontmatter (see [Folder indexes](#folder-indexes)). It writes nothing else, and no other part of `index.md`.
 
 A vault uses the checker only when it contains `scripts/framework.config.json`. Without that file, the checker, the agent hooks, and headless sync skip the vault. The config is JSON data only. The tools never run code from a vault.
 
@@ -15,6 +15,9 @@ A vault uses the checker only when it contains `scripts/framework.config.json`. 
 | Agent hook, post-edit | The edited notes, after the Linter | With `"enforce": "block"`, Claude Code gets exit code 2 and the agent sees the findings. With `"report"`, the findings go to stderr and the hook exits 0. |
 | Agent hook, stop | None | None |
 | `sync:headless` | The notes that changed since the last sync, after the Linter | Logged only. The sync always runs. |
+| `mise run index:generate` | All notes in the configured folders | Rewrites the generated region of each folder `index.md`. Exit 2 on an invalid config or malformed markers. |
+| `mise run index:check` | All notes in the configured folders | Nothing. Exit 1 when any folder `index.md` is stale. |
+| Agent hook, post-edit and stop | All notes in the configured folders of the edited note's vault | Regenerates the folder indexes. Silent on success, never blocks. Runs after the Linter so it reads final frontmatter. |
 
 An invalid config never blocks an agent or a sync. The hook writes `framework: <reason>` to stderr and exits 0. Headless sync logs `framework check skipped: <reason>`. `framework:check` and `framework:report` exit 2.
 
@@ -65,6 +68,26 @@ The loader rejects unknown keys, a status that `statuses` does not list, and a `
 Link values can be `[[Note name]]`, `[[folder/Note|alias]]`, `[text](relative/path.md)`, a note name, or a vault-relative path.
 
 The frontmatter reader accepts the YAML that the Obsidian Linter writes. This is `key: value` pairs with plain or quoted values, inline lists (`[a, b]`), block lists (`  - item`), and block text (`|` or `>`). The reader keeps a nested mapping as one value and does not check its keys. The reader reports all other YAML as a `frontmatter` error.
+
+## Folder indexes
+
+Each configured folder may carry an `index.md` whose `## Files` list is generated, never hand-maintained. The generator owns one region, delimited by marker comments:
+
+```markdown
+<!-- generated-index:start -->
+- [Some Note](202601010000-some-note.md) (unproven) - What the note covers.
+<!-- generated-index:end -->
+```
+
+Everything outside the markers (the folder definition, any Bases status views, trailing prose) is preserved verbatim. Do not hand-edit between the markers: the next generation overwrites it.
+
+- **Source of each bullet.** Title, status, `outcome`, and description come from the note's frontmatter: `- [title](relative/path.md) (status, outcome) - description`. The parenthetical and description are omitted when the note has no such values. A note whose frontmatter cannot be read still gets a bullet: its title falls back to its first H1 heading, then to its file name.
+- **Scope.** The same scope as the checker: Markdown notes in the configured folders (including subfolders, linked by vault-relative path), honoring `ignore` globs, never dot-paths, never an `index.md`. Sorted by title, case-insensitively, then by path. An empty folder lists `None yet.`
+- **First run (bootstrap).** An `index.md` without markers has its content after the `## Files` heading replaced by the marked region (that content was the legacy hand-maintained list; the Files section is conventionally last). Without a `## Files` heading, the section is appended. A missing `index.md` is created as a minimal skeleton: a heading from the folder name, then the marked `## Files` section.
+- **Malformed markers fail loudly.** A start marker without its end (or duplicates) makes `index:generate`/`index:check` exit 2. Folders already processed in that vault keep their updates; later folders are skipped this run. Fix the markers by hand, then re-run. The agent hook catches the same error, reports `index: <reason>` on stderr, and never blocks.
+- **When it runs.** After every agent note edit (post-edit, following the Linter and framework pass) and at agent stop, for the edited note's vault only when the vault has a framework config. By hand after edits made directly in Obsidian: `mise run index:generate -- --vault <name>`. `index:check` reports drift (exit 1) without writing, for audits and CI.
+
+The root `index.md` of a vault is not generated: its subdirectory descriptions are definitional prose, and its Bases views already render from frontmatter.
 
 ## Output
 

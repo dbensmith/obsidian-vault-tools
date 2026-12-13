@@ -62,6 +62,16 @@ description = "Full framework audit of a vault: print every finding, exit 0 even
 dir = "{{ cwd }}"
 run = "node {{ config_root }}/scripts/framework/framework.cjs --report"
 
+[tasks."index:generate"]
+description = "Regenerate the generated ## Files list in every configured folder index.md from note frontmatter. Extra args: --vault <dir|name>, --all"
+dir = "{{ cwd }}"
+run = "node {{ config_root }}/scripts/framework/index-generate.cjs"
+
+[tasks."index:check"]
+description = "Check every configured folder index.md is up to date without writing (exit 1 on stale). Extra args: --vault <dir|name>, --all"
+dir = "{{ cwd }}"
+run = "node {{ config_root }}/scripts/framework/index-generate.cjs --check"
+
 [tasks.test]
 description = "Run every *.test.cjs test in this repo"
 run = "node --test"

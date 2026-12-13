@@ -41,6 +41,8 @@ describe('mise task names invoked in the repo', () => {
     assert.ok(defined.has('setup'));
     assert.ok(defined.has('config:init'));
     assert.ok(defined.has('github:protect:check'));
+    assert.ok(defined.has('index:generate'));
+    assert.ok(defined.has('index:check'));
   });
 
   it('every task run target is an existing script', () => {
