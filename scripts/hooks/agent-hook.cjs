@@ -13,6 +13,10 @@
 //                step after one existsSync.
 //   - stop:      lints the vault's changed notes (delegates to the existing
 //                `--hook --sweep` logic in obsidian-lint.cjs)
+//   - both:      regenerates the vault's folder indexes from frontmatter
+//                (scripts/framework/index-generate.cjs) so the generated
+//                lists are never hand-maintained. Silent on success and
+//                never blocks: index errors go to stderr only.
 //
 // Fast path FIRST: the vault list is loaded from config with node builtins
 // only (no linter, nothing spawned). Outside a configured vault — or for a
@@ -123,6 +127,18 @@ function defaultRunFramework({ vaultDir, filePaths = [] } = {}) {
   return { enforce: config.enforce, errors, text: result.findings.length ? check.formatResult(result) : '' };
 }
 
+// Default index runner: in-process, loaded lazily like the framework
+// runner. Regenerates every configured folder index in the vault from
+// frontmatter. Returns null when the vault has no framework config. An
+// invalid config or malformed index markers throw; runHook reports it
+// in stderr and never blocks on it.
+function defaultRunIndex({ vaultDir } = {}) {
+  const indexGenerate = require('../framework/index-generate.cjs');
+  const result = indexGenerate.generateVault(vaultDir);
+  if (!result.configured) return null;
+  return { changed: result.folders.filter((f) => f.changed).map((f) => f.indexRel) };
+}
+
 function ensureTrailingNewline(s) {
   if (!s) return s;
   return s.endsWith('\n') ? s : `${s}\n`;
@@ -134,9 +150,9 @@ function ensureTrailingNewline(s) {
 //           { vaultPaths, runLint, env, homedir, repoRoot,
 //             configFile, localConfigFile, cwd })
 // `payload` is the parsed stdin JSON object (main() parses stdin text via
-// lib/hook-payload parseHookPayloadText). `runLint` and `runFramework`
-// (receives { vaultDir, filePaths, harness, event }) can be injected by
-// tests; neither is touched on the fast path.
+// lib/hook-payload parseHookPayloadText). `runLint`, `runFramework` and
+// `runIndex` (each receives { vaultDir, filePaths, harness, event }) can
+// be injected by tests; none is touched on the fast path.
 async function runHook(input = {}, opts = {}) {
   const harness = harnessLib.normalizeHarnessOrClaude(input.harness);
   const event = harnessLib.normalizeEventName(input.event);
@@ -239,6 +255,21 @@ async function runHook(input = {}, opts = {}) {
         if (!fw) continue;
         if (fw.text) stderrParts.push(ensureTrailingNewline(fw.text));
         if (fw.enforce === 'block' && fw.errors > 0) frameworkBlocked = true;
+      }
+    }
+
+    // Index pass (post-edit and stop), after lint and framework so it
+    // reads the final frontmatter. Regenerated indexes are picked up by
+    // Sync like any other note. Errors are reported and never block;
+    // success is silent because no agent action is needed. index.md
+    // files are in the Linter's filesToIgnore, so the regenerated lists
+    // need no second lint pass.
+    const runIndex = typeof opts.runIndex === 'function' ? opts.runIndex : defaultRunIndex;
+    for (const group of groups) {
+      try {
+        await runIndex({ vaultDir: group.vaultDir, filePaths: group.filePaths, harness, event });
+      } catch (err) {
+        stderrParts.push(`index: ${cliLib.errorText(err)}\n`);
       }
     }
 
