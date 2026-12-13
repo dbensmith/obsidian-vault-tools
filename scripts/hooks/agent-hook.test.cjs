@@ -532,4 +532,42 @@ describe('agent-hook framework pass (post-edit)', () => {
       assert.equal(calls, 0);
     } finally { cleanupDir(vault); }
   });
+
+  it('post-edit regenerates folder indexes by default', async () => {
+    const { vault, note } = setup('block');
+    try {
+      fs.writeFileSync(note, '---\ntitle: Note\nstatus: proven\nlast_verified: 2026-01-01\ndescription: Hook test note.\n---\n# Note\n');
+      const res = await hook('claude', vault, note);
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.stderr, '');
+      const indexText = fs.readFileSync(path.join(vault, 'reference', 'index.md'), 'utf8');
+      assert.match(indexText, /^- \[Note\]\(Note\.md\) \(proven\) - Hook test note\.$/m);
+      assert.match(indexText, /<!-- generated-index:start -->/);
+    } finally { cleanupDir(vault); }
+  });
+
+  it('a throwing index runner never blocks', async () => {
+    const { vault, note } = setup('report');
+    try {
+      const res = await hook('claude', vault, note, { runIndex: () => { throw new Error('index broke'); } });
+      assert.equal(res.exitCode, 0);
+      assert.match(res.stderr, /index: index broke/);
+    } finally { cleanupDir(vault); }
+  });
+
+  it('index runner runs on stop but not on the fast path', async () => {
+    let calls = 0;
+    const runIndex = () => { calls += 1; return null; };
+    const { vault, note } = setup('block');
+    try {
+      await agentHook.runHook({ harness: 'claude', event: 'stop', payload: { cwd: vault } },
+        { vaultPaths: [vault], runLint: okLint, runIndex });
+      assert.equal(calls, 1);
+      await agentHook.runHook({ harness: 'claude', event: 'post-edit', payload: { tool_input: { file_path: path.join(vault, 'x.png') }, cwd: vault } },
+        { vaultPaths: [vault], runLint: okLint, runIndex });
+      await agentHook.runHook({ harness: 'claude', event: 'post-edit', payload: { tool_input: { file_path: note }, cwd: vault } },
+        { vaultPaths: [path.join(vault, 'elsewhere')], runLint: okLint, runIndex });
+      assert.equal(calls, 1);
+    } finally { cleanupDir(vault); }
+  });
 });
