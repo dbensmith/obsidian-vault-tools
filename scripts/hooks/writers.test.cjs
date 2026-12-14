@@ -12,7 +12,7 @@ const harnessLib = require('../lib/harnesses.cjs');
 const processLib = require('../lib/process.cjs');
 const {
   FAKE_LINTER_DIR,
-  FAKE_NODE,
+  FAKE_MISE,
   tmpDir,
   cleanupDir,
   fakeHomeOpts,
@@ -21,14 +21,17 @@ const {
 } = require('../lib/test-helpers.cjs');
 
 const SCRIPT = path.join(__dirname, 'agent-hook.cjs');
+const REPO = path.resolve(__dirname, '..', '..');
+const REAL_MISE = processLib.which('mise', { misePath: null });
+const scriptUnder = (repoRoot) => `${String(repoRoot).replace(/[\\/]+$/, '')}/scripts/hooks/agent-hook.cjs`;
 
-const cmdFor = (harness, event) => writers.buildHookCommand(FAKE_NODE, SCRIPT, harness, event, {});
+const cmdFor = (harness, event) => writers.buildHookCommand({ repoRoot: REPO, scriptPath: SCRIPT }, harness, event, {});
 
 describe('buildHookCommand', () => {
-  it('double-quotes absolute node and script paths', () => {
-    const cmd = writers.buildHookCommand(FAKE_NODE, SCRIPT, 'claude', 'post-edit', {});
+  it('runs the hook through mise exec with double-quoted repo and script paths', () => {
+    const cmd = writers.buildHookCommand({ repoRoot: REPO, scriptPath: SCRIPT }, 'claude', 'post-edit', {});
     const fix = (p) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p);
-    assert.equal(cmd, `"${fix(FAKE_NODE)}" "${fix(SCRIPT)}" --harness claude --event post-edit`);
+    assert.equal(cmd, `mise -C "${fix(REPO)}" exec -- node "${fix(SCRIPT)}" --harness claude --event post-edit`);
   });
 });
 
@@ -105,14 +108,14 @@ describe('Claude writer', () => {
       const good = fs.readFileSync(file, 'utf8');
       assert.equal(writers.writeClaudeHooks({ ...opts, check: true }).status, 'ok');
 
-      // Stale node path.
+      // Stale repo path.
       const stale = JSON.parse(good);
-      stale.hooks.PostToolUse[0].hooks[0].command = `"C:\\stale\\node.exe" "${SCRIPT}" --harness claude --event post-edit`;
+      stale.hooks.PostToolUse[0].hooks[0].command = `mise -C "C:\\\\stale\\\\repo" exec -- node "${SCRIPT}" --harness claude --event post-edit`;
       writeJson(file, stale);
       const tampered = fs.readFileSync(file, 'utf8');
       r = writers.writeClaudeHooks({ ...opts, check: true });
       assert.equal(r.status, 'drift');
-      assert.match(r.reasons.join(';'), /stale node path/);
+      assert.match(r.reasons.join(';'), /stale repo path/);
       assert.equal(fs.readFileSync(file, 'utf8'), tampered);
 
       // Extra old hook.
@@ -231,13 +234,16 @@ describe('OpenCode writer', () => {
       assert.match(content, /session\.execution\.succeeded/);
       assert.match(content, /Bun\.spawn/);
       assert.match(content, /node:child_process/);
-      assert.deepEqual(writers.parseBakedPaths(content), { nodePath: FAKE_NODE, scriptPath: SCRIPT });
+      assert.match(content, /const MISE_PATH = /);
+      assert.match(content, /const REPO_ROOT = /);
+      assert.doesNotMatch(content, /NODE_PATH/);
+      assert.deepEqual(writers.parseBakedPaths(content), { misePath: FAKE_MISE, repoRoot: REPO });
       assert.equal(writers.writeOpenCodePlugin(opts).status, 'ok');
       assert.equal(fs.readFileSync(file, 'utf8'), content);
     } finally { cleanupDir(home); }
   });
 
-  it('check mode reports drift on a stale baked node path, without writing', () => {
+  it('check mode reports drift on a stale baked mise path, without writing', () => {
     const home = tmpDir('writers-home-');
     try {
       const opts = fakeHomeOpts(home);
@@ -247,11 +253,11 @@ describe('OpenCode writer', () => {
       assert.match(r.reasons.join(';'), /missing/);
       writers.writeOpenCodePlugin(opts);
       assert.equal(writers.writeOpenCodePlugin({ ...opts, check: true }).status, 'ok');
-      const tampered = fs.readFileSync(file, 'utf8').replace(FAKE_NODE.replace(/\\/g, '\\\\'), 'C:\\\\stale\\\\node.exe');
+      const tampered = fs.readFileSync(file, 'utf8').replace(FAKE_MISE.replace(/\\/g, '\\\\'), 'C:\\\\stale\\\\mise.exe');
       fs.writeFileSync(file, tampered, 'utf8');
       r = writers.writeOpenCodePlugin({ ...opts, check: true });
       assert.equal(r.status, 'drift', JSON.stringify(r.reasons));
-      assert.match(r.reasons.join(';'), /stale node path/);
+      assert.match(r.reasons.join(';'), /stale mise path/);
       assert.equal(fs.readFileSync(file, 'utf8'), tampered);
     } finally { cleanupDir(home); }
   });
@@ -267,59 +273,6 @@ describe('OpenCode writer', () => {
       const r = spawnSync(process.execPath, ['--check', mjs], { encoding: 'utf8' });
       assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
     } finally { cleanupDir(home); }
-  });
-});
-
-describe('processLib.resolveNode (used by the writers)', () => {
-  function fakeMiseTree(major) {
-    const dataDir = tmpDir('writers-mise-');
-    const stableDir = path.join(dataDir, 'installs', 'node', String(major));
-    const bin = process.platform === 'win32'
-      ? path.join(stableDir, 'node.exe')
-      : path.join(stableDir, 'bin', 'node');
-    fs.mkdirSync(path.dirname(bin), { recursive: true });
-    fs.writeFileSync(bin, '', 'utf8');
-    return { dataDir, bin };
-  }
-
-  it('prefers the stable major-version install path under MISE_DATA_DIR', () => {
-    const { dataDir, bin } = fakeMiseTree(26);
-    try {
-      const got = processLib.resolveNode({
-        env: { MISE_DATA_DIR: dataDir },
-        miseWhereNode: path.join(dataDir, 'i', 'node-fakehash'),
-        miseWhichNode: '/somewhere/else/node',
-        nodeVersion: '26.15.0',
-      });
-      assert.equal(got, bin);
-    } finally { cleanupDir(dataDir); }
-  });
-
-  it('infers the data dir from mise where (installs/node/<version>)', () => {
-    const { dataDir, bin } = fakeMiseTree(26);
-    try {
-      const got = processLib.resolveNode({
-        env: {},
-        homedir: path.join(dataDir, 'fake-home'),
-        platform: process.platform,
-        miseWhereNode: path.join(dataDir, 'installs', 'node', '26.15.0'),
-        nodeVersion: '26.15.0',
-      });
-      assert.equal(got, bin);
-    } finally { cleanupDir(dataDir); }
-  });
-
-  it('falls back to mise which node, then to the running node', () => {
-    const dataDir = tmpDir('writers-mise-');
-    try {
-      const empty = { env: { MISE_DATA_DIR: dataDir }, miseWhereNode: '', nodeVersion: '26.0.0' };
-      assert.equal(
-        processLib.resolveNode({ ...empty, miseWhichNode: '/mise/current/node' }),
-        '/mise/current/node');
-      assert.equal(
-        processLib.resolveNode({ ...empty, miseWhichNode: '', execPath: '/running/node' }),
-        '/running/node');
-    } finally { cleanupDir(dataDir); }
   });
 });
 
@@ -388,7 +341,7 @@ describe('installAgentHooks orchestration', () => {
       const opts = {
         homedir: home,
         harnesses: ['claude', 'agy', 'opencode'],
-        nodePath: process.execPath,
+        misePath: REAL_MISE,
         scriptPath: SCRIPT,
         pluginSourceDir: fixture,
       };
@@ -406,7 +359,7 @@ describe('installAgentHooks orchestration', () => {
       const opts = {
         homedir: home,
         harnesses: ['opencode'],
-        nodePath: process.execPath,
+        misePath: REAL_MISE,
         scriptPath: SCRIPT,
         pluginSourceDir: fixture,
       };
@@ -463,7 +416,8 @@ describe('installAgentHooks orchestration', () => {
 describe('generated OpenCode plugin behaviour', () => {
   function stubScript(dir) {
     const log = path.join(dir, 'spawn-log.jsonl');
-    const script = path.join(dir, 'stub-hook.cjs');
+    const script = path.join(dir, 'scripts', 'hooks', 'agent-hook.cjs');
+    fs.mkdirSync(path.dirname(script), { recursive: true });
     fs.writeFileSync(script, [
       "'use strict';",
       "const fs = require('node:fs');",
@@ -492,8 +446,8 @@ describe('generated OpenCode plugin behaviour', () => {
     }
   }
 
-  async function loadPlugin(dir, nodePath, scriptPath) {
-    const content = writers.buildOpenCodePlugin({ nodePath, scriptPath });
+  async function loadPlugin(dir, misePath) {
+    const content = writers.buildOpenCodePlugin({ misePath, repoRoot: dir });
     const file = path.join(dir, `plugin-${Math.random().toString(36).slice(2)}.mjs`);
     fs.writeFileSync(file, content, 'utf8');
     const mod = await import(pathToFileURL(file).href);
@@ -502,9 +456,9 @@ describe('generated OpenCode plugin behaviour', () => {
 
   it('V1 server(): tool.execute.after lints write/edit/patch paths, event dedupes turn-end per session', async () => {
     const dir = tmpDir('writers-mise-');
-    const { script, log } = stubScript(dir);
+    const { log } = stubScript(dir);
     try {
-      const plugin = await loadPlugin(dir, process.execPath, script);
+      const plugin = await loadPlugin(dir, REAL_MISE);
       assert.equal(plugin.id, 'obsidian-vault-tools');
       const hooks = await plugin.server({ directory: dir });
       assert.equal(typeof hooks['tool.execute.after'], 'function');
@@ -543,9 +497,9 @@ describe('generated OpenCode plugin behaviour', () => {
 
   it('V2 setup(): ctx.tool.hook("execute.after") honours status/args.input; subscribe sweeps and dedupes; cleanup aborts', async () => {
     const dir = tmpDir('writers-mise-');
-    const { script, log } = stubScript(dir);
+    const { log } = stubScript(dir);
     try {
-      const plugin = await loadPlugin(dir, process.execPath, script);
+      const plugin = await loadPlugin(dir, REAL_MISE);
       let toolHandler = null;
       let seenSignal = null;
       const ctx = {
@@ -583,7 +537,8 @@ describe('generated OpenCode plugin behaviour', () => {
   });
 
   function exitScript(dir, code, stderr) {
-    const script = path.join(dir, `exit-${code}-${Math.random().toString(36).slice(2)}.cjs`);
+    const script = path.join(dir, 'scripts', 'hooks', 'agent-hook.cjs');
+    fs.mkdirSync(path.dirname(script), { recursive: true });
     fs.writeFileSync(script, [
       "'use strict';",
       "process.stdin.resume();",
@@ -599,21 +554,23 @@ describe('generated OpenCode plugin behaviour', () => {
   it('V1: exit 2 appends hook stderr to output.output; other exits add nothing', async () => {
     const dir = tmpDir('writers-mise-');
     try {
-      const block = await loadPlugin(dir, process.execPath, exitScript(dir, 2, 'a.md: error [status] bad\n'));
+      exitScript(dir, 2, 'a.md: error [status] bad\n');
+      const block = await loadPlugin(dir, REAL_MISE);
       const hooks = await block.server({ directory: dir });
       const output = { output: 'Wrote file' };
       await hooks['tool.execute.after']({ tool: 'write', args: { path: 'a.md' }, cwd: dir }, output);
       assert.match(output.output, /^Wrote file\n\n\[obsidian-vault-tools\] .*\na\.md: error \[status\] bad$/);
 
       for (const code of [0, 1]) {
-        const quiet = await loadPlugin(dir, process.execPath, exitScript(dir, code, 'infra noise\n'));
+        exitScript(dir, code, 'infra noise\n');
+        const quiet = await loadPlugin(dir, REAL_MISE);
         const qHooks = await quiet.server({ directory: dir });
         const out = { output: 'Wrote file' };
         await qHooks['tool.execute.after']({ tool: 'write', args: { path: 'a.md' }, cwd: dir }, out);
         assert.equal(out.output, 'Wrote file', `exit ${code} must not surface`);
       }
 
-      const missing = await loadPlugin(dir, path.join(dir, 'no-such-node'), path.join(dir, 'no-such.cjs'));
+      const missing = await loadPlugin(dir, path.join(dir, 'no-such-mise'));
       const mHooks = await missing.server({ directory: dir });
       const out = { output: 'Wrote file' };
       await mHooks['tool.execute.after']({ tool: 'write', args: { path: 'a.md' }, cwd: dir }, out);
@@ -624,7 +581,8 @@ describe('generated OpenCode plugin behaviour', () => {
   it('V2: exit 2 appends a text item to completed result content', async () => {
     const dir = tmpDir('writers-mise-');
     try {
-      const plugin = await loadPlugin(dir, process.execPath, exitScript(dir, 2, 'a.md: error [status] bad\n'));
+      exitScript(dir, 2, 'a.md: error [status] bad\n');
+      const plugin = await loadPlugin(dir, REAL_MISE);
       let toolHandler = null;
       await plugin.setup({ directory: dir, tool: { hook: async (name, h) => { toolHandler = h; } } });
       const arrayEvent = { status: 'completed', tool: 'write', input: { path: 'a.md' }, result: { content: [{ type: 'text', text: 'Wrote file' }] } };
@@ -642,11 +600,11 @@ describe('generated OpenCode plugin behaviour', () => {
 
   it('prefers Bun.spawn when Bun is present (argv array, JSON on stdin)', async () => {
     const dir = tmpDir('writers-mise-');
-    const { script } = stubScript(dir);
+    stubScript(dir);
     const calls = [];
     const previousBun = globalThis.Bun;
     try {
-      const plugin = await loadPlugin(dir, process.execPath, script);
+      const plugin = await loadPlugin(dir, REAL_MISE);
       const hooks = await plugin.server({ directory: dir });
       globalThis.Bun = {
         spawn: (argv, opts) => {
@@ -663,7 +621,7 @@ describe('generated OpenCode plugin behaviour', () => {
       };
       await hooks['tool.execute.after']({ tool: 'write', args: { path: 'x.md' }, cwd: dir }, {});
       assert.equal(calls.length, 1);
-      assert.deepEqual(calls[0].argv, [process.execPath, script, '--harness', 'opencode', '--event', 'post-edit']);
+      assert.deepEqual(calls[0].argv, [REAL_MISE, '-C', dir, 'exec', '--', 'node', scriptUnder(dir), '--harness', 'opencode', '--event', 'post-edit']);
       assert.equal(calls[0].opts.stdin, 'pipe');
       assert.equal(calls[0].opts.windowsHide, true);
       assert.deepEqual(JSON.parse(calls[0].data), { filePaths: ['x.md'], cwd: dir });
@@ -707,10 +665,18 @@ describe('findGitBashExe', () => {
     assert.equal(r, 'C:\\Program Files\\Git\\bin\\bash.exe');
   });
 
-  it('accepts Git Bash from PATH', () => {
+  it('prefers the fixed Git for Windows location over Git Bash on PATH', () => {
     const r = writers.findGitBashExe(winOpts(
-      'C:\\Program Files\\Git\\bin',
-      winSet('C:\\Program Files\\Git\\bin\\bash.exe'),
+      'D:\\tools\\Git\\bin',
+      winSet('D:\\tools\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\bin\\bash.exe'),
+    ));
+    assert.equal(r, 'C:\\Program Files\\Git\\bin\\bash.exe');
+  });
+
+  it('accepts Git Bash from PATH when no fixed location exists', () => {
+    const r = writers.findGitBashExe(winOpts(
+      'D:\\tools\\Git\\bin',
+      winSet('D:\\tools\\Git\\bin\\bash.exe'),
     ));
     assert.match(r, /Git\\bin\\bash\.exe$/i);
   });

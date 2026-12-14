@@ -12,9 +12,9 @@ const { parseSecretsTemplate } = require('./secrets.cjs');
 const { AGENT_HOOK_SCRIPT } = require('./config.cjs');
 
 const FAKE_LINTER_DIR = path.join(__dirname, '..', 'obsidian-linter', 'fixtures', 'fake-linter');
-const FAKE_NODE = process.platform === 'win32'
-  ? 'C:\\Users\\user\\AppData\\Local\\mise\\installs\\node\\26\\node.exe'
-  : '/home/user/.local/share/mise/installs/node/26/bin/node';
+const FAKE_MISE = process.platform === 'win32'
+  ? 'C:\\Users\\user\\.local\\bin\\mise.exe'
+  : '/home/user/.local/bin/mise';
 
 // Create a temp dir and return its path (existing test copies returned the
 // path string; cleanup is cleanupDir / withTmpDir below).
@@ -41,12 +41,12 @@ async function withTmpDir(prefix, fn) {
 }
 
 // Options pointing a home-based writer at a fake home without touching any
-// real tool resolution (writers.test baseOpts shape): a fake stable node
+// real tool resolution (writers.test baseOpts shape): a fake absolute mise
 // path, the real agent-hook script path, and existsSync always true.
 function fakeHomeOpts(home, extra = {}) {
   return {
     homedir: home,
-    nodePath: FAKE_NODE,
+    misePath: FAKE_MISE,
     scriptPath: AGENT_HOOK_SCRIPT,
     existsSync: () => true,
     ...extra,
@@ -218,7 +218,7 @@ function writeJson(file, value) {
 
 module.exports = {
   FAKE_LINTER_DIR,
-  FAKE_NODE,
+  FAKE_MISE,
   tmpDir,
   cleanupDir,
   withTmpDir,

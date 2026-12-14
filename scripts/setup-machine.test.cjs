@@ -17,7 +17,8 @@ const {
 const common = require('./obsidian-sync/common.cjs');
 const configLib = require('./lib/config.cjs');
 const { createSecrets } = require('./lib/secrets.cjs');
-const { resolveNode } = require('./lib/process.cjs');
+const processLib = require('./lib/process.cjs');
+const REAL_MISE = processLib.which('mise', { misePath: null });
 const { fakeRunBatch, tmpDir, cleanupDir, collectLogs } = require('./lib/test-helpers.cjs');
 const { missingMiseTasks } = require('./test-guards.cjs');
 
@@ -584,7 +585,7 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
         homedir: home,
         check: false,
         harnesses: ['claude'],
-        nodePath: process.execPath,
+        misePath: REAL_MISE,
         scriptPath: path.join(__dirname, 'hooks', 'agent-hook.cjs'),
         existsSync: () => true,
       };
@@ -606,7 +607,7 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
       const base = {
         homedir: home,
         harnesses: ['claude'],
-        nodePath: process.execPath,
+        misePath: REAL_MISE,
         scriptPath: path.join(__dirname, 'hooks', 'agent-hook.cjs'),
         pluginSourceDir: path.join(__dirname, 'obsidian-linter', 'fixtures', 'fake-linter'),
       };
@@ -630,22 +631,14 @@ describe('setup-machine.cjs desktop role and hook verification', () => {
       const base = {
         homedir: home,
         harnesses: ['claude'],
-        nodePath: resolveNode({}),
+        misePath: REAL_MISE,
         scriptPath: path.join(__dirname, 'hooks', 'agent-hook.cjs'),
         pluginSourceDir: path.join(__dirname, 'obsidian-linter', 'fixtures', 'fake-linter'),
       };
-      // The CLI child runs with a fake HOME, which on Linux would move
-      // mise's data dir (and with it resolveNode's stable-path answer)
-      // away from the parent's, baking a "stale" node path into the
-      // scratch comparison. Pin MISE_DATA_DIR to the parent's effective
-      // mise data dir so both processes resolve the same node binary.
-      const miseDataDir = configLib.trimmedEnvValue(process.env, 'MISE_DATA_DIR')
-        || path.join(configLib.machineBaseDir('data'), 'mise');
       const env = {
         ...process.env,
         USERPROFILE: home,
         HOME: home,
-        MISE_DATA_DIR: miseDataDir,
         OBSIDIAN_LINTER_DEPS: require('./obsidian-linter/deps-dir.cjs'),
       };
       const runCli = () => spawnSync(process.execPath, [
