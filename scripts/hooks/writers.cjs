@@ -15,11 +15,13 @@
 // regenerated each run from opencode-plugin.tmpl.js next to this file
 // (the generated plugin is standalone and cannot import this repo's lib/).
 //
-// Hook commands use absolute, double-quoted paths (node + agent-hook.cjs),
-// because agy passes the command to cmd.exe exactly as written while Claude
-// runs it in Git Bash on Windows and sh elsewhere. The node path is resolved
-// at setup time (lib/process.cjs resolveNode: mise's stable major-version
-// install path first, then `mise which node`, then the running node).
+// Hook commands are `mise -C <repo> exec -- node <repo>/scripts/hooks/agent-hook.cjs`
+// with the repo path double-quoted, because agy passes the command to cmd.exe
+// exactly as written while Claude runs it in Git Bash on Windows and sh
+// elsewhere. Only the repo clone path is baked: mise resolves node from the
+// repo's mise.toml at invocation, so hooks do not depend on shell profiles or
+// on a machine-specific node install path. The OpenCode plugin is spawned
+// without a shell, so it also bakes the absolute mise executable.
 //
 // Shared pieces live in scripts/lib/: harness table + list parsing
 // (harnesses.cjs), JSON/text IO + atomic writes (fs.cjs), node/PATH
@@ -85,27 +87,60 @@ function samePath(a, b) {
   return a === b || String(a).replace(/\\/g, '/') === String(b).replace(/\\/g, '/');
 }
 
-function buildHookCommand(nodePath, scriptPath, harness, event, opts = {}) {
+function buildHookCommand({ repoRoot, scriptPath }, harness, event, opts = {}) {
   const platform = opts.platform || process.platform;
   const fix = (p) => {
     const s = String(p);
     return platform === 'win32' ? s.replace(/\\/g, '/') : s;
   };
-  return `"${fix(nodePath)}" "${fix(scriptPath)}" --harness ${harness} --event ${event}`;
+  return `mise -C "${fix(repoRoot)}" exec -- node "${fix(scriptPath)}" --harness ${harness} --event ${event}`;
+}
+
+// Absolute mise for the spawned OpenCode plugin: a process with no shell
+// cannot rely on PATH shims, so setup bakes one and fails loudly when it
+// cannot be found. Explicit opts.misePath wins; null disables resolution.
+function resolveMiseExe(opts = {}) {
+  if (opts.misePath === null) return null;
+  if (typeof opts.misePath === 'string' && opts.misePath) return opts.misePath;
+  const platform = opts.platform || process.platform;
+  const existsSync = existsSyncOf(opts);
+  const home = configLib.homeDirOf(opts);
+  const env = opts.env || process.env;
+  const candidates = [];
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    candidates.push(
+      path.join(home, '.local', 'bin', 'mise.exe'),
+      path.join(localAppData, 'bin', 'mise.exe'),
+      path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'mise.exe'),
+    );
+  } else {
+    candidates.push(path.join(home, '.local', 'bin', 'mise'));
+  }
+  for (const c of candidates) {
+    try { if (existsSync(c)) return c; } catch { /* keep looking */ }
+  }
+  return processLib.which('mise', {
+    env,
+    platform,
+    homedir: home,
+    existsSync: typeof opts.existsSync === 'function' ? opts.existsSync : undefined,
+    misePath: null,
+  });
 }
 
 function hookSetup(opts = {}) {
-  const nodePath = opts.nodePath || processLib.resolveNode(opts);
+  const repoRoot = opts.repoRoot || configLib.REPO_ROOT;
   const scriptPath = opts.scriptPath || AGENT_HOOK_SCRIPT;
   return {
-    nodePath: nodePath || null,
+    repoRoot,
     scriptPath,
-    commands: nodePath ? {
-      claudePost: buildHookCommand(nodePath, scriptPath, 'claude', 'post-edit', opts),
-      claudeStop: buildHookCommand(nodePath, scriptPath, 'claude', 'stop', opts),
-      agyPost: buildHookCommand(nodePath, scriptPath, 'agy', 'post-edit', opts),
-      agyStop: buildHookCommand(nodePath, scriptPath, 'agy', 'stop', opts),
-    } : {},
+    commands: {
+      claudePost: buildHookCommand({ repoRoot, scriptPath }, 'claude', 'post-edit', opts),
+      claudeStop: buildHookCommand({ repoRoot, scriptPath }, 'claude', 'stop', opts),
+      agyPost: buildHookCommand({ repoRoot, scriptPath }, 'agy', 'post-edit', opts),
+      agyStop: buildHookCommand({ repoRoot, scriptPath }, 'agy', 'stop', opts),
+    },
   };
 }
 
@@ -172,15 +207,30 @@ function quotedPaths(command) {
   return out;
 }
 
-function diagnoseBakedPaths({ nodeToken, scriptToken, setup, existsSync, label, missingNode, missingScript }) {
+function scriptPathInRepo(repoRoot) {
+  return path.join(String(repoRoot), 'scripts', 'hooks', 'agent-hook.cjs');
+}
+
+function diagnoseBakedPaths({
+  miseToken, repoToken, scriptToken, setup, existsSync, label,
+  missingMise, missingRepo, missingScript,
+}) {
   const reasons = [];
-  if (nodeToken) {
-    if (setup.nodePath && !samePath(nodeToken, setup.nodePath)) {
-      reasons.push(`stale node path ${label}: ${nodeToken}`);
+  if (miseToken) {
+    if (setup.misePath && !samePath(miseToken, setup.misePath)) {
+      reasons.push(`stale mise path ${label}: ${miseToken}`);
     }
-    try { if (!existsSync(nodeToken)) reasons.push(`node path does not exist: ${nodeToken}`); } catch { /* ignore */ }
-  } else if (missingNode) {
-    reasons.push(missingNode);
+    try { if (!existsSync(miseToken)) reasons.push(`mise path does not exist: ${miseToken}`); } catch { /* ignore */ }
+  } else if (missingMise) {
+    reasons.push(missingMise);
+  }
+  if (repoToken) {
+    if (setup.repoRoot && !samePath(repoToken, setup.repoRoot)) {
+      reasons.push(`stale repo path ${label}: ${repoToken}`);
+    }
+    try { if (!existsSync(repoToken)) reasons.push(`repo path does not exist: ${repoToken}`); } catch { /* ignore */ }
+  } else if (missingRepo) {
+    reasons.push(missingRepo);
   }
   if (scriptToken) {
     if (setup.scriptPath && !samePath(scriptToken, setup.scriptPath)) {
@@ -195,11 +245,11 @@ function diagnoseBakedPaths({ nodeToken, scriptToken, setup, existsSync, label, 
 
 function analyzeCommand(command, expectedCommand, setup, opts = {}) {
   const tokens = quotedPaths(command);
-  if (tokens.length < 2) {
-    return ['hook command does not use two absolute double-quoted paths (node + agent-hook.cjs)'];
+  if (tokens.length !== 2) {
+    return ['hook command does not use two absolute double-quoted paths (repo + agent-hook.cjs)'];
   }
   const reasons = diagnoseBakedPaths({
-    nodeToken: tokens[0],
+    repoToken: tokens[0],
     scriptToken: tokens[1],
     setup,
     existsSync: existsSyncOf(opts),
@@ -347,16 +397,15 @@ function diagnoseClaude(settings, setup, opts) {
   ];
 }
 
-// The one node-missing failure result shared by all three writers.
-function nodeMissingResult(harness, file) {
-  return { harness, status: 'fail', file, reasons: ['could not resolve an absolute node path (mise which node failed)'], changed: false };
+// The one mise-missing failure result for the spawned OpenCode plugin.
+function miseMissingResult(harness, file) {
+  return { harness, status: 'fail', file, reasons: ['could not resolve an absolute mise path for the OpenCode plugin (install mise or set MISE_PATH)'], changed: false };
 }
 
 function writeClaudeHooks(opts = {}) {
   const check = Boolean(opts.check);
   const setup = hookSetup(opts);
   const file = harnessLib.harnessConfigFile('claude', opts);
-  if (!setup.nodePath) return nodeMissingResult('claude', file);
   const oldInfo = sharedFs.tryReadJson(file);
   if (oldInfo.exists && isPlainObject(oldInfo.parsed) && oldInfo.parsed.hooks !== undefined &&
       !isPlainObject(oldInfo.parsed.hooks)) {
@@ -368,7 +417,7 @@ function writeClaudeHooks(opts = {}) {
     harness: 'claude', file, oldInfo, newObj: next, check,
     diagnose: (old) => diagnoseClaude(old, setup, opts),
   });
-  return { ...result, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -464,15 +513,13 @@ function writeAgyHooks(opts = {}) {
   const check = Boolean(opts.check);
   const setup = hookSetup(opts);
   const file = harnessLib.harnessConfigFile('agy', opts);
-  if (!setup.nodePath) return nodeMissingResult('agy', file);
   const oldInfo = sharedFs.tryReadJson(file);
   const next = oldInfo.exists && isPlainObject(oldInfo.parsed) ? cloneJson(oldInfo.parsed) : {};
   applyAgyHooks(next, setup.commands.agyPost, setup.commands.agyStop);
-  const result = finishJsonWriter({
+  return finishJsonWriter({
     harness: 'agy', file, oldInfo, newObj: next, check,
     diagnose: (old) => diagnoseAgy(old, setup, opts),
   });
-  return { ...result, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
 }
 
 // ---------------------------------------------------------------------------
@@ -492,13 +539,12 @@ function opencodePluginTemplate() {
 }
 
 function buildOpenCodePlugin(opts = {}) {
-  const setup = opts.nodePath !== undefined && opts.scriptPath !== undefined
-    ? { nodePath: opts.nodePath, scriptPath: opts.scriptPath }
-    : hookSetup(opts);
-  if (!setup.nodePath) return null;
+  const repoRoot = opts.repoRoot || configLib.REPO_ROOT;
+  const misePath = opts.misePath !== undefined ? opts.misePath : resolveMiseExe(opts);
+  if (!misePath) return null;
   return opencodePluginTemplate()
-    .replaceAll('__NODE_PATH_JSON__', JSON.stringify(String(setup.nodePath)))
-    .replaceAll('__SCRIPT_PATH_JSON__', JSON.stringify(String(setup.scriptPath || AGENT_HOOK_SCRIPT)));
+    .replaceAll('__MISE_PATH_JSON__', JSON.stringify(String(misePath)))
+    .replaceAll('__REPO_ROOT_JSON__', JSON.stringify(String(repoRoot)));
 }
 
 function parseBakedPaths(content) {
@@ -507,31 +553,36 @@ function parseBakedPaths(content) {
     if (!m) return null;
     try { return JSON.parse(m[1]); } catch { return null; }
   };
-  return { nodePath: grab('NODE_PATH'), scriptPath: grab('SCRIPT_PATH') };
+  return { misePath: grab('MISE_PATH'), repoRoot: grab('REPO_ROOT') };
 }
 
 function diagnoseOpenCodePlugin(existing, setup, opts, file) {
   if (existing === null) return [`OpenCode plugin is missing: ${file}`];
   const baked = parseBakedPaths(existing);
   return diagnoseBakedPaths({
-    nodeToken: baked.nodePath,
-    scriptToken: baked.scriptPath,
+    miseToken: baked.misePath,
+    repoToken: baked.repoRoot,
+    scriptToken: baked.repoRoot ? scriptPathInRepo(baked.repoRoot) : null,
     setup,
     existsSync: existsSyncOf(opts),
     label: 'in OpenCode plugin',
-    missingNode: 'OpenCode plugin has no baked node path',
+    missingMise: 'OpenCode plugin has no baked mise path',
+    missingRepo: 'OpenCode plugin has no baked repo path',
     missingScript: 'OpenCode plugin has no baked agent-hook path',
   });
 }
 
 function writeOpenCodePlugin(opts = {}) {
   const check = Boolean(opts.check);
-  const setup = hookSetup(opts);
+  const repoRoot = opts.repoRoot || configLib.REPO_ROOT;
+  const scriptPath = opts.scriptPath || AGENT_HOOK_SCRIPT;
+  const misePath = resolveMiseExe(opts);
   const file = harnessLib.harnessConfigFile('opencode', opts);
-  if (!setup.nodePath) return nodeMissingResult('opencode', file);
-  const desired = buildOpenCodePlugin({ nodePath: setup.nodePath, scriptPath: setup.scriptPath });
+  if (!misePath) return miseMissingResult('opencode', file);
+  const setup = { repoRoot, scriptPath, misePath };
+  const desired = buildOpenCodePlugin({ repoRoot, misePath });
   const existing = sharedFs.readText(file);
-  const result = finishTextWriter({
+  return finishTextWriter({
     harness: 'opencode',
     file,
     desired,
@@ -540,7 +591,6 @@ function writeOpenCodePlugin(opts = {}) {
     diagnoseReasons: diagnoseOpenCodePlugin(existing, setup, opts, file),
     diffReason: 'OpenCode plugin differs from the generated plugin',
   });
-  return { ...result, nodePath: setup.nodePath, scriptPath: setup.scriptPath };
 }
 
 // ---------------------------------------------------------------------------
@@ -596,22 +646,31 @@ function isWslBash(exe, opts = {}) {
 }
 
 function findGitBashExe(opts = {}) {
-  // PATH lookup first (lib/process.which, mise fallback disabled so this
-  // never spawns), then the fixed Git for Windows install locations.
+  // Git for Windows first: PATH on Windows often has WSL's system32 bash
+  // ahead of it, and Claude's shell-form hooks use Git Bash when installed.
+  const platform = opts.platform || process.platform;
+  const existsSync = existsSyncOf(opts);
+  if (platform === 'win32') {
+    const candidates = [
+      'C:\\Program Files\\Git\\bin\\bash.exe',
+      'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+      'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+      'C:\\Program Files (x86)\\Git\\usr\\bin\\bash.exe',
+    ];
+    for (const c of candidates) {
+      try { if (existsSync(c)) return c; } catch { /* keep looking */ }
+    }
+  }
+  // Then PATH, excluding WSL's launchers (lib/process.which, mise fallback
+  // disabled so this never spawns).
   const viaPath = processLib.which('bash', {
     env: opts.env,
-    platform: opts.platform,
+    platform,
     homedir: configLib.homeDirOf(opts),
     existsSync: typeof opts.existsSync === 'function' ? opts.existsSync : undefined,
     misePath: null,
   });
   if (viaPath && !isWslBash(viaPath, opts)) return viaPath;
-  const candidates = [
-    'C:\\Program Files\\Git\\bin\\bash.exe',
-    'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
-  ];
-  const existsSync = existsSyncOf(opts);
-  for (const c of candidates) { if (existsSync(c)) return c; }
   return null;
 }
 
@@ -705,10 +764,11 @@ function scratchAttemptsFor(harness, opts) {
     const text = sharedFs.readText(file);
     if (text === null) return attempts;
     const baked = parseBakedPaths(text);
-    if (!baked.nodePath || !baked.scriptPath) return attempts;
+    if (!baked.misePath || !baked.repoRoot) return attempts;
     for (const event of ['post-edit', 'stop']) {
       attempts.push({
-        event, nodePath: baked.nodePath, scriptPath: baked.scriptPath, pluginFile: file,
+        event, misePath: baked.misePath, repoRoot: baked.repoRoot,
+        scriptPath: scriptPathInRepo(baked.repoRoot), pluginFile: file,
         buildPayload: (notePath, tmpVault) => (event === 'stop'
           ? { filePaths: [], cwd: tmpVault }
           : { filePaths: [notePath], cwd: tmpVault }),
@@ -726,7 +786,7 @@ function scratchAttemptsFor(harness, opts) {
 // plugin's V1 server() hooks: tool.execute.after for post-edit, the
 // session.idle event for stop. The plugin then spawns the baked
 // agent-hook command exactly as OpenCode would.
-function runOpenCodePluginScratch(attempt, stdinText, env, tmpVault) {
+function runOpenCodePluginScratch(attempt, stdinText, env, tmpVault, opts = {}) {
   const loaderPath = path.join(tmpVault, 'opencode-scratch-loader.mjs');
   const loader = [
     "import { pathToFileURL } from 'node:url';",
@@ -759,7 +819,7 @@ function runOpenCodePluginScratch(attempt, stdinText, env, tmpVault) {
   // OpenCode itself always loads the plugin as an ES module.
   const pluginCopy = path.join(tmpVault, 'opencode-plugin-under-test.mjs');
   fs.copyFileSync(attempt.pluginFile, pluginCopy);
-  return processLib.runSync(attempt.nodePath, [loaderPath, pluginCopy, attempt.event], {
+  return processLib.runSync(opts.execPath || process.execPath, [loaderPath, pluginCopy, attempt.event], {
     input: stdinText, timeout: 60000, env,
   });
 }
@@ -790,7 +850,7 @@ function verifyOpenCodeSurfacing(attempt, opts) {
       OBSIDIAN_LINT_BACKEND: 'headless',
     };
     const stdinText = JSON.stringify({ filePaths: [notePath], cwd: tmpVault });
-    const r = runOpenCodePluginScratch({ ...attempt, event: 'post-edit' }, stdinText, env, tmpVault);
+    const r = runOpenCodePluginScratch({ ...attempt, event: 'post-edit' }, stdinText, env, tmpVault, opts);
     if (!r || r.error) return [`surfacing scratch run failed: ${r && r.error ? cliLib.errorText(r.error) : 'no result'}`];
     if (r.status !== 0) return [`surfacing scratch run exited ${r.status}: ${`${r.stdout || ''}${r.stderr || ''}`.trim().slice(0, 250)}`];
     let output = '';
@@ -817,7 +877,7 @@ function verifyInstalledHookOnScratch(harness, opts = {}) {
       }
       return false;
     }
-    try { return Boolean(existsSync(a.nodePath) && existsSync(a.scriptPath) && (!a.pluginFile || existsSync(a.pluginFile))); } catch { return true; }
+    try { return Boolean(existsSync(a.misePath) && existsSync(a.scriptPath) && (!a.pluginFile || existsSync(a.pluginFile))); } catch { return true; }
   });
   if (usable.length === 0) return { harness, ran: false, ok: false, reasons: [] };
 
@@ -842,16 +902,16 @@ function verifyInstalledHookOnScratch(harness, opts = {}) {
       if (injected) {
         r = injected({
           harness, event: attempt.event, command: attempt.command || null,
-          nodePath: attempt.nodePath || null, scriptPath: attempt.scriptPath || null,
+          misePath: attempt.misePath || null, repoRoot: attempt.repoRoot || null,
+          scriptPath: attempt.scriptPath || null,
           pluginFile: attempt.pluginFile || null,
-          args: attempt.command ? ['--harness', harness, '--event', attempt.event]
-            : [attempt.scriptPath, '--harness', 'opencode', '--event', attempt.event],
+          args: ['--harness', harness, '--event', attempt.event],
           payload, stdinText, env, tmpVault, notePath,
         });
       } else if (attempt.command) {
         r = runCommandInShell(attempt.command, stdinText, harness, env, opts);
       } else {
-        r = runOpenCodePluginScratch(attempt, stdinText, env, tmpVault);
+        r = runOpenCodePluginScratch(attempt, stdinText, env, tmpVault, opts);
       }
       if (!r || r.error) {
         reasons.push(`${attempt.event} scratch run failed: ${r && r.error ? cliLib.errorText(r.error) : 'no result'}`);
@@ -892,8 +952,6 @@ function installAgentHooks(opts = {}) {
   // --harness therefore skips every harness instead of installing all.
   const forced = opts.harnesses !== undefined ? harnessLib.parseHarnessList(opts.harnesses) : null;
   const results = [];
-  let cachedNodePath = opts.nodePath;
-  let nodeResolved = opts.nodePath !== undefined;
 
   for (const harness of harnessLib.HARNESS_NAMES) {
     let result;
@@ -902,9 +960,8 @@ function installAgentHooks(opts = {}) {
     } else if (forced === null && !harnessPresent(harness, opts)) {
       result = { harness, status: 'skip', file: null, reasons: ['not installed'], changed: false };
     } else {
-      if (!nodeResolved) { cachedNodePath = processLib.resolveNode(opts); nodeResolved = true; }
       try {
-        result = WRITERS[harness]({ ...opts, nodePath: cachedNodePath, check });
+        result = WRITERS[harness]({ ...opts, check });
       } catch (err) {
         result = {
           harness, status: 'fail', file: null, changed: false,
@@ -913,7 +970,7 @@ function installAgentHooks(opts = {}) {
       }
       if (check && (result.status === 'ok' || result.status === 'drift')) {
         try {
-          const scratch = verifyInstalledHookOnScratch(harness, { ...opts, nodePath: cachedNodePath });
+          const scratch = verifyInstalledHookOnScratch(harness, opts);
           result.scratch = scratch;
           if (scratch.ran && !scratch.ok) {
             result = { ...result, status: 'fail', reasons: [...(result.reasons || []), ...scratch.reasons] };

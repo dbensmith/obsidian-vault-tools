@@ -41,19 +41,19 @@ describe('tmpDir / cleanupDir / withTmpDir', () => {
 });
 
 describe('fakeHomeOpts', () => {
-  it('supplies homedir, a fake node path, the agent-hook script, and existsSync', () => {
+  it('supplies homedir, a fake mise path, the agent-hook script, and existsSync', () => {
     const home = '/home/user/fake-home';
     const opts = fakeHomeOpts(home);
     assert.equal(opts.homedir, home);
     assert.equal(opts.existsSync('/anything'), true);
-    assert.ok(opts.nodePath.endsWith(process.platform === 'win32' ? 'node.exe' : 'bin/node'));
+    assert.ok(opts.misePath.endsWith(process.platform === 'win32' ? 'mise.exe' : 'bin/mise'));
     assert.ok(String(opts.scriptPath).endsWith(path.join('hooks', 'agent-hook.cjs')));
     assert.equal(fs.existsSync(opts.scriptPath), true);
   });
 
   it('lets extra override individual keys', () => {
-    const opts = fakeHomeOpts('/home/user', { nodePath: '/custom/node', check: true });
-    assert.equal(opts.nodePath, '/custom/node');
+    const opts = fakeHomeOpts('/home/user', { misePath: '/custom/mise', check: true });
+    assert.equal(opts.misePath, '/custom/mise');
     assert.equal(opts.check, true);
   });
 });

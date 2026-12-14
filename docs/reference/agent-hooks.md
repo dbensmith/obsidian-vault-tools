@@ -1,6 +1,6 @@
 # Agent hooks
 
-Setup installs user-level hooks for each detected harness. All three call the same repository hook with absolute Node and script paths, so they work from any shell. On a write inside a configured vault, the hook lints the note. At turn end it sweeps the vault's changed notes — meaning notes listed by `git status` (porcelain) when the vault contains a `.git` directory, otherwise Markdown files modified within the last 120 seconds.
+Setup installs user-level hooks for each detected harness. All three run the same repository hook through the repository's mise environment (`mise -C <repo> exec -- node <repo>/scripts/hooks/agent-hook.cjs`), so tooling resolves from the repo's `mise.toml` rather than the caller's shell profile, and they work from any shell. On a write inside a configured vault, the hook lints the note. At turn end it sweeps the vault's changed notes — meaning notes listed by `git status` (porcelain) when the vault contains a `.git` directory, otherwise Markdown files modified within the last 120 seconds.
 
 | Harness | File written | Events |
 | --- | --- | --- |

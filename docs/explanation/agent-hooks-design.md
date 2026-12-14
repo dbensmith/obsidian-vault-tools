@@ -6,7 +6,7 @@ Hooks are global, user-level harness configuration — not files inside vaults:
 - Antigravity CLI: `~/.gemini/config/hooks.json`
 - OpenCode: `~/.config/opencode/plugins/obsidian-vault-tools.js`
 
-One install per machine covers every configured vault, works whatever folder the agent starts in, and survives moving or renaming vaults. Setup writes absolute Node and script paths because each harness runs hook commands through a different shell (for example `cmd.exe` for agy, Git Bash for Claude Code on Windows).
+One install per machine covers every configured vault, works whatever folder the agent starts in, and survives moving or renaming vaults. Setup writes the repository path (and, for the spawned OpenCode plugin, the absolute mise executable) because each harness runs hook commands through a different shell (for example `cmd.exe` for agy, Git Bash for Claude Code on Windows) and the plugin runs without a shell at all. The hook itself is invoked as `mise -C <repo> exec -- node <repo>/scripts/hooks/agent-hook.cjs`, so node and every other tool come from the repository's `mise.toml` rather than from shell profiles or a machine-specific node install.
 
 Why not a vault-local `.agents/` hook directory?
 

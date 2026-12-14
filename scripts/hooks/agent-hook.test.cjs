@@ -134,6 +134,31 @@ describe('agent-hook fast path', () => {
   const outsideVault = path.join(os.tmpdir(), 'ovt-agent-hook-vaults', 'Notes');
   const outsideNote = path.join(outsideRoot, 'Note.md');
 
+  it('spawns no process at all (no linter, no mise) for out-of-scope payloads', async () => {
+    // Installed hooks wrap this script in `mise exec`, but the hook itself
+    // must add no spawn of its own on the fast path: patch child_process
+    // before the lazy require inside defaultRunLint can destructure it.
+    const childProcess = require('node:child_process');
+    const original = childProcess.spawn;
+    const calls = [];
+    childProcess.spawn = (...args) => { calls.push(args); throw new Error('spawn on fast path'); };
+    try {
+      for (const payload of [
+        { tool_input: { file_path: outsideNote }, cwd: outsideRoot },
+        { tool_input: { file_path: path.join(outsideVault, 'image.png') }, cwd: outsideVault },
+        { cwd: outsideRoot },
+      ]) {
+        const res = await agentHook.runHook({
+          harness: 'claude', event: 'post-edit', payload,
+        }, { vaultPaths: [outsideVault] });
+        assert.equal(res.exitCode, 0);
+      }
+      assert.deepEqual(calls, []);
+    } finally {
+      childProcess.spawn = original;
+    }
+  });
+
   it('exits 0 without loading the linter when the note is outside every vault', async () => {
     const loader = explodingRunner();
     const vault = outsideVault;
