@@ -238,6 +238,19 @@ async function runHook(input = {}, opts = {}) {
       }
       if (childStderr) stderrParts.push(childStderr);
       if (status !== 0) lintFailed = true;
+      // Delegated-timestamp mode: after a successful lint, stamp
+      // `updated` on files whose comparable content actually changed
+      // since the ledger's last stamped hash (stamp-updated.cjs).
+      // Post-edit groups only — stop/sweep runs also cover in-app
+      // editor edits the timestamp plugin owns. Never blocks.
+      if (!group.sweep && status === 0) {
+        try {
+          const { stampUpdatedFiles } = require('../obsidian-linter/stamp-updated.cjs');
+          stampUpdatedFiles(group.vaultDir, group.filePaths);
+        } catch (err) {
+          stderrParts.push(`stamp: ${cliLib.errorText(err)}\n`);
+        }
+      }
     }
 
     // Framework pass (post-edit only), after lint so it sees the linted

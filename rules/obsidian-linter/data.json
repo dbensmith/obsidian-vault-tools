@@ -72,10 +72,10 @@
     },
     "yaml-timestamp": {
       "enabled": true,
-      "date-created": true,
+      "date-created": false,
       "date-created-key": "created",
       "date-created-source-of-truth": "frontmatter",
-      "date-modified": true,
+      "date-modified": false,
       "date-modified-key": "updated",
       "date-modified-source-of-truth": "user or Linter edits",
       "format": "\"YYYY-MM-DDTHH:mm:ssZ\"",

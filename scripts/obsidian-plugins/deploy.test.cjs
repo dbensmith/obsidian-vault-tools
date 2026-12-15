@@ -21,6 +21,7 @@ const {
 const CANONICAL_RULES = path.join(__dirname, '..', '..', 'rules', 'obsidian-linter', 'data.json');
 const EXPECTED_PLUGINS = [
   { id: 'obsidian-linter', repo: 'platers/obsidian-linter' },
+  { id: 'front-matter-timestamps', repo: 'pookhaosc1/obsidian-front-matter-timestamps' },
   { id: 'obsidian-custom-attachment-location', repo: 'mnaoumov/obsidian-custom-attachment-location' },
   { id: 'advanced-rename-and-delete-handler', repo: 'mnaoumov/obsidian-advanced-rename-and-delete-handler' },
   { id: 'notebook-navigator', repo: 'johansan/notebook-navigator' },
