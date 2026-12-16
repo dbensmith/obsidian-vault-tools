@@ -154,6 +154,10 @@ function ensureTrailingNewline(s) {
 // lib/hook-payload parseHookPayloadText). `runLint`, `runFramework` and
 // `runIndex` (each receives { vaultDir, filePaths, harness, event }) can
 // be injected by tests; none is touched on the fast path.
+// `stampUpdatedFiles(vaultDir, filePaths)` (the delegated-timestamp
+// stamp) can likewise be injected; the default forwards opts.env and
+// opts.homedir so the per-machine ledger follows the injected
+// environment instead of the real one.
 async function runHook(input = {}, opts = {}) {
   const harness = harnessLib.normalizeHarnessOrClaude(input.harness);
   const event = harnessLib.normalizeEventName(input.event);
@@ -212,6 +216,10 @@ async function runHook(input = {}, opts = {}) {
 
     // Inside a configured vault: only now may anything heavy load or spawn.
     const runner = await resolveLintRunner({ ...opts, env });
+    const stampRunner = typeof opts.stampUpdatedFiles === 'function'
+      ? opts.stampUpdatedFiles
+      : (stampVaultDir, stampFilePaths) => require('../obsidian-linter/stamp-updated.cjs')
+        .stampUpdatedFiles(stampVaultDir, stampFilePaths, { env, homedir: opts.homedir });
     const stderrParts = [];
     let lintFailed = false;
     let spawnFailed = false;
@@ -245,8 +253,7 @@ async function runHook(input = {}, opts = {}) {
       // editor edits the timestamp plugin owns. Never blocks.
       if (!group.sweep && status === 0) {
         try {
-          const { stampUpdatedFiles } = require('../obsidian-linter/stamp-updated.cjs');
-          stampUpdatedFiles(group.vaultDir, group.filePaths);
+          stampRunner(group.vaultDir, group.filePaths);
         } catch (err) {
           stderrParts.push(`stamp: ${cliLib.errorText(err)}\n`);
         }
