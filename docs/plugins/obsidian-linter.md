@@ -12,7 +12,11 @@ Upstream: https://github.com/platers/obsidian-linter.
 The canonical rules skip these files in every vault:
 
 - `index.md` files.
-- The folder `templates/` at the vault root. A template must not get `created` and `updated` values, because each new note from the template copies them.
+- The folder `templates/` at the vault root. A template must not get `created` and `updated` values, because each new note from the template copies them. Front Matter Timestamps excludes the same folder in its seeded settings.
+
+## Timestamps are delegated
+
+The canonical rules turn yaml-timestamp's `date-created` and `date-modified` off, so linting never changes `created` or `updated`. [Front Matter Timestamps](front-matter-timestamps.md) owns both values for in-app edits, and the agent hook stamps agent edits after a successful post-edit lint (see [Agent hooks](../reference/agent-hooks.md)). The yaml-timestamp rule stays enabled with its keys and format, which the agent stamp reads to find the `updated` key.
 - The Evernote migration template `scripts/evernote_migration/template.md`.
 
 ## What you must do

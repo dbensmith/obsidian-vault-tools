@@ -5,6 +5,7 @@ Every plugin in `config/plugins.json`. Setup seeds a plugin's latest upstream re
 | Plugin id | Upstream repo | Licence | Manual steps |
 | --- | --- | --- | --- |
 | `obsidian-linter` | https://github.com/platers/obsidian-linter | MIT | [Obsidian Linter](obsidian-linter.md) |
+| `front-matter-timestamps` | https://github.com/pookhaosc1/obsidian-front-matter-timestamps | MIT | [Front Matter Timestamps](front-matter-timestamps.md) |
 | `obsidian-custom-attachment-location` | https://github.com/mnaoumov/obsidian-custom-attachment-location | MIT | no manual steps |
 | `advanced-rename-and-delete-handler` | https://github.com/mnaoumov/obsidian-advanced-rename-and-delete-handler | MIT | no manual steps |
 | `notebook-navigator` | https://github.com/johansan/notebook-navigator | GPL-3.0 | no manual steps |
