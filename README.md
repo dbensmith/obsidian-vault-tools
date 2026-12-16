@@ -1,6 +1,6 @@
 # obsidian-vault-tools
 
-Cross-machine tooling for Obsidian vaults that sync through Obsidian Sync. It lints notes with each vault's own Obsidian Linter plugin so desktop, headless, and mobile see identical results; seeds mobile-safe plugins and the canonical Linter rules into every vault; syncs headless servers with Obsidian Headless; and installs agent hooks that lint every note an agent writes.
+Cross-machine tooling for Obsidian vaults that sync through Obsidian Sync. It lints notes with each vault's own Obsidian Linter plugin so desktop, headless, and mobile see identical results; seeds the default plugins (mobile-safe, plus the documented desktop-only AI Image Analyzer for Omnisearch) and the canonical Linter rules into every vault; syncs headless servers with Obsidian Headless; and installs agent hooks that lint every note an agent writes.
 
 ## Quick start
 

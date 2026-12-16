@@ -17,13 +17,18 @@ own code: see "Startup script" below.
 | `obsidian-custom-attachment-location` | https://github.com/mnaoumov/obsidian-custom-attachment-location | MIT |
 | `advanced-rename-and-delete-handler` | https://github.com/mnaoumov/obsidian-advanced-rename-and-delete-handler | MIT |
 | `notebook-navigator` | https://github.com/johansan/notebook-navigator | GPL-3.0 |
+| `omnisearch` | https://github.com/scambier/obsidian-omnisearch | GPL-3.0 |
+| `text-extractor` | https://github.com/scambier/obsidian-text-extractor | GPL-3.0 |
+| `ai-image-analyzer` | https://github.com/Swaggeroo/obsidian-ai-image-analyzer | GPL-3.0 |
+| `ai-providers` | https://github.com/pfrankov/obsidian-ai-providers | MIT |
 | `fix-require-modules` | https://github.com/mnaoumov/obsidian-codescript-toolkit | MIT |
 
 Licences are those of the upstream repositories above. Because this
 repo ships no copies of the plugins, no licence texts or source
-offers are redistributed here; Notebook Navigator's GPL-3.0 terms
-apply to the copy downloaded from its upstream repository on the
-machine where setup seeds it.
+offers are redistributed here; each GPL-3.0 plugin above (Notebook
+Navigator, Omnisearch, Text Extractor, AI Image Analyzer) applies
+its terms to the copy downloaded from its upstream repository on
+the machine where setup seeds it.
 
 ## Startup script
 

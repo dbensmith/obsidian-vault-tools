@@ -4,7 +4,7 @@ Setup seeds plugins from `config/plugins.json`. A plugin works on mobile only if
 
 1. Check the upstream release manifest (`manifest.json`):
    - `id` is the plugin id you will configure.
-   - `isDesktopOnly` is `false`. Setup does not check this; a desktop-only plugin will not run on mobile.
+   - `isDesktopOnly` is `false`. Setup does not check this; a desktop-only plugin will not run on mobile. The one deliberate exception is `ai-image-analyzer` (desktop-only upstream, seeded for Omnisearch AI image indexing; see [Omnisearch](../plugins/omnisearch.md)).
 2. Add one entry to `config/plugins.json`:
 
    ```json

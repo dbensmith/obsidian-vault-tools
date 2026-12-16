@@ -1,0 +1,6 @@
+{
+  "PDFIndexing": true,
+  "officeIndexing": true,
+  "imagesIndexing": true,
+  "aiImageIndexing": false
+}
