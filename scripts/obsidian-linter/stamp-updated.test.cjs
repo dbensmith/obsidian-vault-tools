@@ -31,6 +31,12 @@ function makeVault(t) {
           'convert-to-utc': false,
           'update-on-file-contents-updated': 'never',
         },
+        'yaml-key-sort': {
+          enabled: true,
+          'yaml-key-priority-sort-order': ['title: ', 'description: ', 'aliases: ', 'tags: ', 'type: ', 'audience: '],
+          'priority-keys-at-start-of-yaml': true,
+          'yaml-sort-order-for-other-keys': 'Ascending Alphabetical',
+        },
       },
     }),
     'utf8',
@@ -127,6 +133,147 @@ test('inserts created and updated when both are missing', (t) => {
   const text = fs.readFileSync(note, 'utf8');
   assert.match(text, /^created: "2026-12-15T10:30:00[+-]\d{2}:\d{2}"$/m);
   assert.match(text, /^updated: "2026-12-15T10:30:00[+-]\d{2}:\d{2}"$/m);
+});
+
+test('inserting a missing created does not re-stamp on the next identical touch', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  const note = path.join(vault, 'New.md');
+  fs.writeFileSync(note, '---\ntitle: New\n---\nbody\n', 'utf8');
+  stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: NOW });
+  const firstStamp = updatedLine(note);
+  const res = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: new Date(2026, 11, 15, 11, 0, 0) });
+  assert.deepEqual(res.stamped, []);
+  assert.deepEqual(res.unchanged, [note]);
+  assert.equal(updatedLine(note), firstStamp);
+});
+
+test('frontmatter key reorder alone does not re-stamp', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  const note = writeNote(vault, 'A.md', 'hello');
+  stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: NOW });
+  const stamped = updatedLine(note);
+  // yaml-key-sort reorders keys between touches; order is not content.
+  fs.writeFileSync(
+    note,
+    `---\nupdated: ${stamped}\ntitle: A.md\ncreated: "2001-09-09T01:46:40-06:00"\n---\nhello\n`,
+    'utf8',
+  );
+  const res = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: new Date(2026, 11, 15, 11, 0, 0) });
+  assert.deepEqual(res.stamped, []);
+  assert.equal(updatedLine(note), stamped);
+});
+
+test('stamps a note with an empty frontmatter block', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  const note = path.join(vault, 'Empty.md');
+  fs.writeFileSync(note, '---\n---\nbody\n', 'utf8');
+  const res = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: NOW });
+  assert.deepEqual(res.stamped, [note]);
+  const text = fs.readFileSync(note, 'utf8');
+  assert.match(text, /^created: "2026-12-15T10:30:00[+-]\d{2}:\d{2}"$/m);
+  assert.match(text, /^updated: "2026-12-15T10:30:00[+-]\d{2}:\d{2}"$/m);
+});
+
+test('preserves CRLF line endings and does not re-stamp an identical CRLF rewrite', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  const note = path.join(vault, 'Crlf.md');
+  fs.writeFileSync(
+    note,
+    '---\r\ntitle: Crlf\r\ncreated: "2001-09-09T01:46:40-06:00"\r\nupdated: "2001-09-09T01:46:40-06:00"\r\n---\r\nbody\r\n',
+    'utf8',
+  );
+  const first = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: NOW });
+  assert.deepEqual(first.stamped, [note]);
+  const text = fs.readFileSync(note, 'utf8');
+  assert.ok(text.includes('\r\n'));
+  assert.ok(!/[^\r]\n/.test(text));
+  const res = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: new Date(2026, 11, 15, 11, 0, 0) });
+  assert.deepEqual(res.stamped, []);
+  assert.deepEqual(res.unchanged, [note]);
+});
+
+test('keeps an existing created when only updated is missing', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  const note = path.join(vault, 'Kept.md');
+  fs.writeFileSync(note, '---\ntitle: Kept\ncreated: "2001-09-09T01:46:40-06:00"\n---\nbody\n', 'utf8');
+  const res = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: NOW });
+  assert.deepEqual(res.stamped, [note]);
+  const text = fs.readFileSync(note, 'utf8');
+  assert.match(text, /^created: "2001-09-09T01:46:40-06:00"$/m);
+  assert.match(text, /^updated: "2026-12-15T10:30:00[+-]\d{2}:\d{2}"$/m);
+});
+
+test('inserts missing keys in yaml-key-sort position', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  const note = path.join(vault, 'Sorted.md');
+  fs.writeFileSync(note, '---\ntitle: Sorted\ntags:\n  - x\nzebra: z\n---\nbody\n', 'utf8');
+  const res = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: NOW });
+  assert.deepEqual(res.stamped, [note]);
+  const keys = fs.readFileSync(note, 'utf8').split('\n')
+    .map((ln) => ln.match(/^([^:\s#][^:]*):/)?.[1])
+    .filter(Boolean);
+  assert.deepEqual(keys, ['title', 'tags', 'created', 'updated', 'zebra']);
+});
+
+test('skips every file without writing a ledger when the format is not canonical', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  const dataPath = path.join(vault, '.obsidian', 'plugins', 'obsidian-linter', 'data.json');
+  const data = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
+  data.ruleConfigs['yaml-timestamp'].format = '"dddd, MMMM Do YYYY"';
+  fs.writeFileSync(dataPath, JSON.stringify(data), 'utf8');
+  const note = writeNote(vault, 'A.md', 'hello');
+  const before = fs.readFileSync(note, 'utf8');
+  const res = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: NOW });
+  assert.equal(res.delegated, true);
+  assert.deepEqual(res.stamped, []);
+  assert.deepEqual(res.skipped, [note]);
+  assert.equal(fs.readFileSync(note, 'utf8'), before);
+  assert.equal(fs.existsSync(ledgerPath), false);
+});
+
+test('no stamp when date-modified is missing from the Linter settings', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  const dataPath = path.join(vault, '.obsidian', 'plugins', 'obsidian-linter', 'data.json');
+  const data = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
+  delete data.ruleConfigs['yaml-timestamp']['date-modified'];
+  fs.writeFileSync(dataPath, JSON.stringify(data), 'utf8');
+  const note = writeNote(vault, 'A.md', 'hello');
+  const res = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: NOW });
+  assert.equal(res.delegated, false);
+  assert.deepEqual(res.stamped, []);
+});
+
+test('no stamp when the vault has no Linter settings at all', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  fs.rmSync(path.join(vault, '.obsidian', 'plugins', 'obsidian-linter', 'data.json'));
+  const note = writeNote(vault, 'A.md', 'hello');
+  const res = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: NOW });
+  assert.equal(res.delegated, false);
+  assert.deepEqual(res.skipped, [note]);
+});
+
+test('skips a note without frontmatter', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  const note = path.join(vault, 'Plain.md');
+  fs.writeFileSync(note, '# Plain\n\nbody\n', 'utf8');
+  const res = stamp.stampUpdatedFiles(vault, [note], { ledgerPath, now: NOW });
+  assert.equal(res.delegated, true);
+  assert.deepEqual(res.skipped, [note]);
+  assert.equal(fs.readFileSync(note, 'utf8'), '# Plain\n\nbody\n');
+});
+
+test('a file that cannot be written is skipped without aborting the batch', (t) => {
+  const { vault, ledgerPath } = makeVault(t);
+  const locked = writeNote(vault, 'Locked.md', 'hello');
+  const free = writeNote(vault, 'Free.md', 'hello');
+  fs.chmodSync(locked, 0o444);
+  t.after(() => { try { fs.chmodSync(locked, 0o644); } catch { /* already cleaned */ } });
+  let res;
+  assert.doesNotThrow(() => { res = stamp.stampUpdatedFiles(vault, [locked, free], { ledgerPath, now: NOW }); });
+  assert.deepEqual(res.stamped, [free]);
+  assert.deepEqual(res.skipped, [locked]);
+  assert.match(updatedLine(free), /^"2026-12-15T10:30:00[+-]\d{2}:\d{2}"$/);
+  assert.equal(fs.existsSync(ledgerPath), true);
 });
 
 test('formatTimestamp honors UTC conversion and rejects unknown formats', () => {
