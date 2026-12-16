@@ -8,7 +8,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "entities": "4.5.0",
+    "entities": "9.0.0",
     "moment": "2.31.0"
   }
 }
