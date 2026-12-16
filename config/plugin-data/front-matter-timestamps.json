@@ -3,11 +3,11 @@
   "autoAddTimestamps": true,
   "createdPropertyName": "created",
   "modifiedPropertyName": "updated",
-  "dateFormat": "\"YYYY-MM-DDTHH:mm:ssZ\"",
-  "allowNonEmptyNewFile": false,
+  "dateFormat": "YYYY-MM-DDTHH:mm:ssZ",
+  "allowNonEmptyNewFile": true,
   "delayAddingTimestamps": 1000,
   "delayModifiedUpdate": 1000,
-  "excludedFolders": [],
+  "excludedFolders": ["templates"],
   "customCommand": "",
   "debug": false
 }
