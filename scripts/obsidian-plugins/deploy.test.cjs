@@ -24,6 +24,10 @@ const EXPECTED_PLUGINS = [
   { id: 'obsidian-custom-attachment-location', repo: 'mnaoumov/obsidian-custom-attachment-location' },
   { id: 'advanced-rename-and-delete-handler', repo: 'mnaoumov/obsidian-advanced-rename-and-delete-handler' },
   { id: 'notebook-navigator', repo: 'johansan/notebook-navigator' },
+  { id: 'omnisearch', repo: 'scambier/obsidian-omnisearch' },
+  { id: 'text-extractor', repo: 'scambier/obsidian-text-extractor' },
+  { id: 'ai-image-analyzer', repo: 'Swaggeroo/obsidian-ai-image-analyzer' },
+  { id: 'ai-providers', repo: 'pfrankov/obsidian-ai-providers' },
   { id: 'fix-require-modules', repo: 'mnaoumov/obsidian-codescript-toolkit' },
 ];
 
@@ -104,6 +108,7 @@ test('check mode reports missing plugins and seeded settings as drift, downloads
   assert.ok(res.drifts.includes('plugins/obsidian-linter/data.json'));
   assert.ok(res.drifts.includes('plugins/obsidian-custom-attachment-location/data.json'));
   assert.ok(res.drifts.includes('plugins/advanced-rename-and-delete-handler/data.json'));
+  assert.ok(res.drifts.includes('plugins/omnisearch/data.json'));
   assert.ok(res.drifts.includes('plugins/fix-require-modules/data.json'));
   assert.ok(res.drifts.includes(STARTUP_SCRIPT_DEST_REL));
   assert.equal(fs.existsSync(path.join(vault, '.obsidian')), false, 'check mode writes nothing');
@@ -166,6 +171,11 @@ test('apply mode seeds missing plugins from the latest upstream release and is i
   assert.equal(ardhData.shouldHandleRenames, true);
   assert.equal(ardhData.shouldHandleDeletions, false);
   assert.equal(ardhData.shouldRenameAttachmentFolder, true);
+  const omnisearchData = JSON.parse(fs.readFileSync(pluginFile(vault, 'omnisearch', 'data.json'), 'utf8'));
+  assert.equal(omnisearchData.PDFIndexing, true);
+  assert.equal(omnisearchData.officeIndexing, true);
+  assert.equal(omnisearchData.imagesIndexing, true);
+  assert.equal(omnisearchData.aiImageIndexing, false);
 
   // CodeScript Toolkit: seeded settings point at the seeded startup script.
   const codescript = JSON.parse(fs.readFileSync(pluginFile(vault, 'fix-require-modules', 'data.json'), 'utf8'));

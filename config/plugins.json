@@ -4,6 +4,10 @@
     { "id": "obsidian-custom-attachment-location", "repo": "mnaoumov/obsidian-custom-attachment-location" },
     { "id": "advanced-rename-and-delete-handler", "repo": "mnaoumov/obsidian-advanced-rename-and-delete-handler" },
     { "id": "notebook-navigator", "repo": "johansan/notebook-navigator" },
+    { "id": "omnisearch", "repo": "scambier/obsidian-omnisearch" },
+    { "id": "text-extractor", "repo": "scambier/obsidian-text-extractor" },
+    { "id": "ai-image-analyzer", "repo": "Swaggeroo/obsidian-ai-image-analyzer" },
+    { "id": "ai-providers", "repo": "pfrankov/obsidian-ai-providers" },
     { "id": "fix-require-modules", "repo": "mnaoumov/obsidian-codescript-toolkit" }
   ]
 }

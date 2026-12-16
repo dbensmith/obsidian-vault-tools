@@ -8,6 +8,8 @@ Setup downloads a plugin's latest upstream release assets (`main.js`, `manifest.
 
 The one exception is the Obsidian Linter's `data.json`: the canonical rules in `rules/obsidian-linter/data.json` are enforced on every setup run, unless that run uses `--no-sync`, which skips Sync and plugin deployment. Rules are this repository's own configuration, not upstream plugin code.
 
+One seeded plugin is desktop-only by deliberate exception: `ai-image-analyzer` (its upstream manifest sets `isDesktopOnly: true`), seeded so Omnisearch can offer AI image indexing on desktop. It seeds and syncs like every other plugin; Obsidian mobile does not load it, and its analysis cache syncs with the vault. Every other default plugin is mobile-safe. See [Omnisearch](../plugins/omnisearch.md).
+
 ## Why the in-Obsidian updater owns versions
 
 The CodeScript Toolkit startup script runs inside Obsidian at every startup and updates all plugins and themes. Giving version ownership to that single in-app updater avoids two writers racing (setup overwriting a newer plugin with an older download, or Obsidian updating one setup keeps reverting), works identically on mobile, and removes any need to vendor, pin, or checksum plugin binaries here. Plugin trust for the startup script is per device and never synced; see [CodeScript Toolkit](../plugins/codescript-toolkit.md).
