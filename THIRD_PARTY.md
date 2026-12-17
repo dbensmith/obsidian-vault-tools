@@ -14,6 +14,7 @@ own code: see "Startup script" below.
 | Plugin id | Upstream repository | Licence |
 | --------- | ------------------- | ------- |
 | `obsidian-linter` | https://github.com/platers/obsidian-linter | MIT |
+| `front-matter-timestamps` | https://github.com/pookhaosc1/obsidian-front-matter-timestamps | MIT |
 | `obsidian-custom-attachment-location` | https://github.com/mnaoumov/obsidian-custom-attachment-location | MIT |
 | `advanced-rename-and-delete-handler` | https://github.com/mnaoumov/obsidian-advanced-rename-and-delete-handler | MIT |
 | `notebook-navigator` | https://github.com/johansan/notebook-navigator | GPL-3.0 |

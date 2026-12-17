@@ -596,3 +596,100 @@ describe('agent-hook framework pass (post-edit)', () => {
     } finally { cleanupDir(vault); }
   });
 });
+
+describe('agent-hook delegated-timestamp stamp', () => {
+  const okLint = async () => ({ status: 0, stdout: '', stderr: '' });
+
+  // A delegated-mode vault (Linter yaml-timestamp dates off) plus a
+  // throwaway per-machine state dir, so the real stamper's ledger
+  // lands under the injected env, never the developer's state dir.
+  function setupStampVault() {
+    const vault = tmpDir('agent-hook-stamp-');
+    const pluginDir = path.join(vault, '.obsidian', 'plugins', 'obsidian-linter');
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'data.json'), JSON.stringify({
+      ruleConfigs: {
+        'yaml-timestamp': {
+          enabled: true,
+          'date-created': false,
+          'date-modified': false,
+          'date-created-key': 'created',
+          'date-modified-key': 'updated',
+          format: '"YYYY-MM-DDTHH:mm:ssZ"',
+          'convert-to-utc': false,
+        },
+      },
+    }), 'utf8');
+    const note = path.join(vault, 'Note.md');
+    fs.writeFileSync(note, '---\ntitle: Note\ncreated: "2001-09-09T01:46:40-06:00"\nupdated: "2001-09-09T01:46:40-06:00"\n---\nbody\n', 'utf8');
+    const stateDir = tmpDir('agent-hook-stamp-state-');
+    const env = { ...process.env, LOCALAPPDATA: stateDir, XDG_STATE_HOME: stateDir };
+    return { vault, note, stateDir, env };
+  }
+
+  const cleanup = (s) => { cleanupDir(s.vault); cleanupDir(s.stateDir); };
+  const postEdit = (s, extra = {}) => agentHook.runHook({
+    harness: 'claude', event: 'post-edit',
+    payload: { tool_input: { file_path: s.note }, cwd: s.vault },
+  }, { vaultPaths: [s.vault], runLint: okLint, env: s.env, ...extra });
+  const updatedOf = (note) => fs.readFileSync(note, 'utf8').match(/^updated:\s*(.*)$/m)[1];
+
+  it('stamps after a successful post-edit lint and leaves an identical rewrite alone', async () => {
+    const s = setupStampVault();
+    try {
+      const first = await postEdit(s);
+      assert.equal(first.exitCode, 0);
+      assert.notEqual(updatedOf(s.note), '"2001-09-09T01:46:40-06:00"');
+      assert.match(updatedOf(s.note), /^"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}"$/);
+      const ledgerPath = path.join(s.stateDir, 'obsidian-vault-tools', 'frontmatter-stamp-ledger.json');
+      assert.equal(fs.existsSync(ledgerPath), true);
+      const stampedValue = updatedOf(s.note);
+      const second = await postEdit(s);
+      assert.equal(second.exitCode, 0);
+      assert.equal(updatedOf(s.note), stampedValue);
+    } finally { cleanup(s); }
+  });
+
+  it('stamps only on a successful post-edit lint — never on Stop/sweep, lint failure, or spawn failure', async () => {
+    const s = setupStampVault();
+    const calls = [];
+    const stampUpdatedFiles = (vaultDir, filePaths) => { calls.push({ vaultDir, filePaths }); };
+    try {
+      const lintFailed = await postEdit(s, {
+        runLint: async () => ({ status: 2, stdout: '', stderr: 'broken YAML\n' }),
+        stampUpdatedFiles,
+      });
+      assert.equal(lintFailed.exitCode, 2);
+      const stop = await agentHook.runHook({
+        harness: 'claude', event: 'stop', payload: { cwd: s.vault },
+      }, { vaultPaths: [s.vault], runLint: okLint, stampUpdatedFiles });
+      assert.equal(stop.exitCode, 0);
+      const spawnFailed = await postEdit(s, {
+        runLint: () => { throw new Error('spawn broke'); },
+        stampUpdatedFiles,
+      });
+      assert.equal(spawnFailed.exitCode, 0);
+      assert.deepEqual(calls, []);
+      const ok = await postEdit(s, { stampUpdatedFiles });
+      assert.equal(ok.exitCode, 0);
+      assert.deepEqual(calls, [{ vaultDir: s.vault, filePaths: [s.note] }]);
+    } finally { cleanup(s); }
+  });
+
+  it('a throwing stamper is reported on stderr, never blocks, and later passes still run', async () => {
+    const s = setupStampVault();
+    let frameworkCalls = 0;
+    let indexCalls = 0;
+    try {
+      const res = await postEdit(s, {
+        stampUpdatedFiles: () => { throw new Error('disk full'); },
+        runFramework: () => { frameworkCalls++; return null; },
+        runIndex: () => { indexCalls++; return null; },
+      });
+      assert.equal(res.exitCode, 0);
+      assert.match(res.stderr, /stamp: disk full/);
+      assert.equal(frameworkCalls, 1);
+      assert.equal(indexCalls, 1);
+    } finally { cleanup(s); }
+  });
+});

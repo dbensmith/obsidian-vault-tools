@@ -1,6 +1,7 @@
 {
   "plugins": [
     { "id": "obsidian-linter", "repo": "platers/obsidian-linter" },
+    { "id": "front-matter-timestamps", "repo": "pookhaosc1/obsidian-front-matter-timestamps" },
     { "id": "obsidian-custom-attachment-location", "repo": "mnaoumov/obsidian-custom-attachment-location" },
     { "id": "advanced-rename-and-delete-handler", "repo": "mnaoumov/obsidian-advanced-rename-and-delete-handler" },
     { "id": "notebook-navigator", "repo": "johansan/notebook-navigator" },
