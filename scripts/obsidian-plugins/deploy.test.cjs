@@ -261,6 +261,33 @@ test('an installed plugin is never touched, whatever its version', async (t) => 
   assert.equal(checked.status, 'ok', JSON.stringify(checked));
 });
 
+test('a partial plugin install (manifest.json without main.js) is reported as drift and re-seeded without touching data.json', async (t) => {
+  const vault = tmpVault(t);
+  const omDir = path.join(vault, '.obsidian', 'plugins', 'omnisearch');
+  fs.mkdirSync(omDir, { recursive: true });
+  fs.writeFileSync(path.join(omDir, 'manifest.json'), `${JSON.stringify({ id: 'omnisearch', version: '1.0.0' }, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(omDir, 'data.json'), '{"keep":"mine"}\n', 'utf8');
+
+  const checkedFetch = makeFakeFetch();
+  const checked = await deployVaultConfig(vault, { check: true, fetch: checkedFetch });
+  assert.equal(checked.status, 'drift');
+  assert.ok(checked.drifts.includes('plugins/omnisearch/main.js'), `expected main.js drift, got: ${checked.drifts.join(', ')}`);
+  assert.ok(!checked.drifts.includes('plugins/omnisearch/manifest.json'));
+  assert.deepEqual(checkedFetch.calls, [], 'check mode must not fetch');
+
+  const applied = await deployVaultConfig(vault, { fetch: makeFakeFetch() });
+  assert.equal(applied.status, 'changed', JSON.stringify(applied.errors));
+  assert.ok(applied.seededPlugins.includes('omnisearch'));
+  assert.equal(fs.readFileSync(path.join(omDir, 'main.js'), 'utf8'), '// fake omnisearch main.js\n');
+  assert.equal(fs.readFileSync(path.join(omDir, 'data.json'), 'utf8'), '{"keep":"mine"}\n', 'existing data.json is preserved');
+
+  // Re-running is now a no-op.
+  const rerunFetch = makeFakeFetch();
+  const rerun = await deployVaultConfig(vault, { check: true, fetch: rerunFetch });
+  assert.equal(rerun.status, 'ok', JSON.stringify(rerun));
+  assert.deepEqual(rerunFetch.calls, []);
+});
+
 test('seeded settings and the startup script are never overwritten', async (t) => {
   const vault = tmpVault(t);
   const calDir = path.join(vault, '.obsidian', 'plugins', 'obsidian-custom-attachment-location');
