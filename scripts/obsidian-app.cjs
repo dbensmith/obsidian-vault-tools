@@ -427,7 +427,10 @@ function openVaultUriRaw(vaultDir, opts = {}) {
 
 function openVaultMinimized(vaultDir, opts = {}) {
   const cliPath = opts.cliPath || findObsidianCli(opts);
-  const vaultName = opts.vaultName || path.basename(path.resolve(vaultDir));
+  const obsJson = opts.obsJson !== undefined ? opts.obsJson : readObsidianJson(getObsidianJsonPath(opts));
+  const registered = findRegisteredVault(vaultDir, obsJson);
+  const resolvedDir = registered ? registered.path : vaultDir;
+  const vaultName = registered ? registered.name : (opts.vaultName || path.basename(path.resolve(resolvedDir)));
   const runner = opts.runCli || runObsidianCli;
   const wait = opts.sleep || processLib.sleep;
 
@@ -453,7 +456,7 @@ function openVaultMinimized(vaultDir, opts = {}) {
     }
   }
 
-  const r = openVaultUriRaw(vaultDir, opts);
+  const r = openVaultUriRaw(resolvedDir, opts);
   const status = r && typeof r.status === 'number' ? r.status : (r && r.error ? 1 : 0);
   if (status !== 0) {
     return {
