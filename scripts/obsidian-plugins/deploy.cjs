@@ -7,9 +7,11 @@
 //     Setup only SEEDS a plugin that is missing from a vault, by downloading
 //     the latest release assets (main.js, manifest.json, optional styles.css)
 //     from https://github.com/<repo>/releases/latest/download/<asset>.
-//     A plugin that is already present (its manifest.json exists) is never
-//     overwritten, downgraded or "repaired" here: CodeScript Toolkit's
-//     startup script keeps installed plugins current inside Obsidian.
+//     A plugin that is already complete (manifest.json and main.js exist) is
+//     never overwritten or downgraded here: CodeScript Toolkit's startup
+//     script keeps installed plugins current inside Obsidian. A partial
+//     install (e.g. manifest.json without main.js) is detected and re-seeded
+//     without touching data.json.
 //     This repo carries no plugin bundles and pins no version or checksum.
 //   - obsidian-linter data.json: this repo's canonical rules
 //     (rules/obsidian-linter/data.json), always enforced -- the ONE
@@ -353,17 +355,19 @@ async function deployVaultConfig(targetVaultDir, opts = {}) {
     else if (res === 'drift') drifts.push(label);
   };
 
-  // 1. Seed each missing plugin from its latest upstream release. A plugin
-  //    whose manifest.json already exists is left completely alone.
+  // 1. Seed each missing or incomplete plugin from its latest upstream release.
+  //    A plugin whose required assets (main.js and manifest.json) all exist is
+  //    left completely alone. A partial install is re-seeded without touching data.json.
   for (const plugin of plugins) {
-    const destManifest = path.join(pluginsDir, plugin.id, 'manifest.json');
-    const label = `plugins/${plugin.id}/manifest.json`;
-    if (fs.existsSync(destManifest)) {
+    const missingAssets = REQUIRED_ASSETS.filter(
+      (asset) => !fs.existsSync(path.join(pluginsDir, plugin.id, asset)),
+    );
+    if (missingAssets.length === 0) {
       presentPlugins.push(plugin.id);
       continue;
     }
     if (check) {
-      drifts.push(label);
+      for (const asset of missingAssets) drifts.push(`plugins/${plugin.id}/${asset}`);
       continue;
     }
     try {
