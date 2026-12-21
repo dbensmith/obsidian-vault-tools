@@ -9,8 +9,9 @@
 //   - Obsidian account item:      tag `obsidian-vault-tools/account`
 //   - each vault's E2EE item:     tag `obsidian-vault-tools/e2ee` plus
 //                                 `obsidian-vault-tools/vault/<folder>`
-//                                 (folder = local vault folder name; the
-//                                 remote vault name defaults to the folder
+//                                 (or the item's `username` field, exposed
+//                                 by `op item list` as `additional_information`;
+//                                 the remote vault name defaults to the folder
 //                                 name; an extra tag
 //                                 `obsidian-vault-tools/remote/<name>`
 //                                 overrides it)
@@ -67,11 +68,12 @@ function usage() {
     '',
     'Tag convention (applied once in 1Password):',
     '  Obsidian account item   tag obsidian-vault-tools/account',
-    '  Each vault E2EE item    tags obsidian-vault-tools/e2ee and',
-    '                          obsidian-vault-tools/vault/<folder>',
-    '                          (optional obsidian-vault-tools/remote/<name>',
-    '                           overrides the remote vault name, which',
-    '                           otherwise defaults to the folder name)',
+    '  Each vault E2EE item    tag obsidian-vault-tools/e2ee; vault name comes',
+    '                          from obsidian-vault-tools/vault/<folder> or the',
+    '                          item username (additional_information in op item',
+    '                          list). Optional obsidian-vault-tools/remote/<name>',
+    '                          overrides the remote vault name, which otherwise',
+    '                          defaults to the folder name',
     '',
     'Flags:',
     '  --force            overwrite existing local config files',
@@ -100,6 +102,23 @@ function parseArgs(argv = []) {
   };
 }
 
+function extractUsername(item) {
+  if (typeof item.additional_information === 'string' && item.additional_information.trim() !== '') {
+    return item.additional_information.trim();
+  }
+  if (Array.isArray(item.fields)) {
+    const field = item.fields.find((f) => f && typeof f === 'object' && (
+      f.purpose === 'USERNAME'
+      || f.id === 'username'
+      || (typeof f.label === 'string' && f.label.toLowerCase() === 'username')
+    ));
+    if (field && typeof field.value === 'string' && field.value.trim() !== '') {
+      return field.value.trim();
+    }
+  }
+  return '';
+}
+
 function normalizeItem(item) {
   if (!item || typeof item !== 'object') return null;
   const vault = item.vault && typeof item.vault === 'object' ? item.vault : {};
@@ -110,6 +129,7 @@ function normalizeItem(item) {
     vaultId,
     vaultName: vault.name || vaultId || '',
     tags: Array.isArray(item.tags) ? item.tags.map(String) : [],
+    username: extractUsername(item),
   };
 }
 
@@ -149,13 +169,15 @@ function buildConfigFromItems(rawItems) {
   const seenFolders = new Map();
   for (const item of items.filter((i) => hasTag(i, E2EE_TAG))) {
     const folderTags = tagsWithPrefix(item, VAULT_TAG_PREFIX);
-    if (folderTags.length === 0) {
-      throw new Error(`E2EE item "${item.title || item.id}" has no ${VAULT_TAG_PREFIX}<folder> tag — add one tag per vault folder`);
-    }
     if (folderTags.length > 1) {
       throw new Error(`E2EE item "${item.title || item.id}" has multiple vault folder tags (${folderTags.join(', ')}) — exactly one is allowed`);
     }
-    const folder = folderTags[0].slice(VAULT_TAG_PREFIX.length);
+    const folder = folderTags.length === 1
+      ? folderTags[0].slice(VAULT_TAG_PREFIX.length)
+      : item.username;
+    if (!folder) {
+      throw new Error(`E2EE item "${item.title || item.id}" has no ${VAULT_TAG_PREFIX}<folder> tag or username field — add one tag or set the item username`);
+    }
     if (seenFolders.has(folder)) {
       throw new Error(`duplicate E2EE items for vault folder "${folder}" ("${seenFolders.get(folder)}" and "${item.title || item.id}") — exactly one E2EE item per vault`);
     }
