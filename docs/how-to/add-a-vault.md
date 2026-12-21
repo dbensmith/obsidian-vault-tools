@@ -4,7 +4,7 @@ A vault entry names a local folder and the remote vault it syncs with.
 
 1. Create the remote vault in your Obsidian Sync account, if it does not exist yet.
 2. Make sure the local folder exists under the configured root (default `~/Obsidian/<folder>`), or set the vault's `path` in the local config.
-3. Give the vault an end-to-end encryption item in 1Password, tagged `obsidian-vault-tools/e2ee` and `obsidian-vault-tools/vault/<folder>`. Add `obsidian-vault-tools/remote/<name>` only if the remote name differs from `<folder>`.
+3. Give the vault an end-to-end encryption item in 1Password, tagged `obsidian-vault-tools/e2ee`, with the vault name in either `obsidian-vault-tools/vault/<folder>` or the item's `username` field. Add `obsidian-vault-tools/remote/<name>` only if the remote name differs from `<folder>`.
 4. Seed or edit the local config:
    - Fastest: `mise run config:init -- --force`, then `mise run config:check`.
    - By hand: add `{ "folder": "<folder>", "remoteVault": "<remote>" }` to `vaults` in `config/sync.config.local.json`, and add one `OBSIDIAN_E2EE_<FOLDER>=op://<vault-id>/<item-id>/password` line to `config/secrets.env.tpl`, where `<FOLDER>` is the folder name upper-cased with every non-alphanumeric character replaced by `_`.

@@ -7,7 +7,7 @@ Local config is personal and gitignored. Seeding creates it from tagged 1Passwor
 | Item | Tags |
 | --- | --- |
 | Obsidian account | `obsidian-vault-tools/account` (exactly one item) |
-| Each vault's end-to-end encryption password | `obsidian-vault-tools/e2ee` and `obsidian-vault-tools/vault/<folder>` (exactly one per folder) |
+| Each vault's end-to-end encryption password | `obsidian-vault-tools/e2ee` and either `obsidian-vault-tools/vault/<folder>` or the item's `username` field (exactly one per folder) |
 | Remote vault name differs from the folder (optional) | `obsidian-vault-tools/remote/<name>` (`<name>` replaces `<folder>` as the remote vault name) |
 
 `<folder>` is the local vault folder name, for example `Notes`.

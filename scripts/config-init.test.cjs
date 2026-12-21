@@ -79,9 +79,43 @@ describe('buildConfigFromItems', () => {
     );
   });
 
-  it('errors clearly when an E2EE item has no vault folder tag', () => {
+  it('errors clearly when an E2EE item has no vault folder tag or username', () => {
     const bad = { ...e2eeNotes, tags: ['obsidian-vault-tools/e2ee'] };
-    assert.throws(() => buildConfigFromItems([accountItem, bad]), /E2EE item .* has no obsidian-vault-tools\/vault\/<folder> tag/);
+    assert.throws(() => buildConfigFromItems([accountItem, bad]), /E2EE item .* has no obsidian-vault-tools\/vault\/<folder> tag or username field/);
+  });
+
+  it('uses username (additional_information or fields) for folder and remoteVault when no vault tag is present', () => {
+    const fromOverview = {
+      id: 'e2eeitemfake003',
+      title: 'Obsidian E2EE — Personal',
+      vault: { id: 'vaultfake001', name: 'Example vault' },
+      tags: ['obsidian-vault-tools/e2ee'],
+      additional_information: 'Personal',
+    };
+    const fromFields = {
+      id: 'e2eeitemfake004',
+      title: 'Obsidian E2EE — Journal',
+      vault: { id: 'vaultfake001', name: 'Example vault' },
+      tags: ['obsidian-vault-tools/e2ee'],
+      fields: [{ id: 'username', label: 'username', value: 'Journal' }],
+    };
+    const { secretsText, syncConfigText } = buildConfigFromItems([accountItem, fromOverview, fromFields]);
+    assert.ok(secretsText.includes(`OBSIDIAN_E2EE_PERSONAL=${ref('vaultfake001', 'e2eeitemfake003', 'password')}`));
+    assert.ok(secretsText.includes(`OBSIDIAN_E2EE_JOURNAL=${ref('vaultfake001', 'e2eeitemfake004', 'password')}`));
+    assert.deepEqual(JSON.parse(syncConfigText), {
+      vaults: [
+        { folder: 'Journal', remoteVault: 'Journal' },
+        { folder: 'Personal', remoteVault: 'Personal' },
+      ],
+    });
+  });
+
+  it('prefers the obsidian-vault-tools/vault/<folder> tag over username when both are present', () => {
+    const tagged = { ...e2eeNotes, additional_information: 'DifferentName' };
+    const { syncConfigText } = buildConfigFromItems([accountItem, tagged]);
+    assert.deepEqual(JSON.parse(syncConfigText), {
+      vaults: [{ folder: 'Notes', remoteVault: 'Notes' }],
+    });
   });
 
   it('errors clearly on duplicate E2EE items for one folder', () => {

@@ -218,6 +218,53 @@ test('openVaultMinimized launches Obsidian minimized before obsidian://open and 
   assert.deepEqual(events, ['launch', 'version', 'minimize-eval', 'probe-unopened', 'open-uri', 'minimize-eval']);
 });
 
+test('openVaultMinimized uses registered vault path and name casing from obsidian.json', () => {
+  const registeredPath = path.resolve(path.join('vaults', 'Personal'));
+  const lowerPath = path.resolve(path.join('vaults', 'personal'));
+  const obsJson = {
+    vaults: {
+      a: { path: registeredPath, open: false },
+    },
+  };
+  let openedPath = null;
+  const cliVaultArgs = [];
+  let vaultOpen = false;
+  const res = obsApp.openVaultMinimized(lowerPath, {
+    vaultName: 'personal',
+    obsJson,
+    cliPath: 'C:\\Fake\\Obsidian.com',
+    isRunning: () => true,
+    runCli: (_cli, args) => {
+      if (args[0] === 'version') return { status: 0, stdout: '1.15.1', stderr: '', out: '1.15.1' };
+      const vaultArg = args.find((a) => a.startsWith('vault='));
+      if (vaultArg) cliVaultArgs.push(vaultArg);
+      const codeArg = args.find((a) => a.startsWith('code=')) || '';
+      if (codeArg.includes('BrowserWindow')) {
+        return { status: 0, stdout: '=> {"ok":true,"minimized":1,"total":1}', stderr: '', out: '' };
+      }
+      return vaultOpen
+        ? { status: 0, stdout: '=> Personal', stderr: '', out: '=> Personal' }
+        : { status: 0, stdout: 'Error: Command "eval" not found.', stderr: '', out: '' };
+    },
+    openVault: (dir) => {
+      openedPath = dir;
+      vaultOpen = true;
+      return { status: 0 };
+    },
+    skipWin32Minimize: true,
+    sleep: () => {},
+    minimizeTimeoutMs: 50,
+    pollMs: 1,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.alreadyOpen, false);
+  if (process.platform === 'win32') {
+    assert.equal(openedPath, registeredPath);
+    assert.ok(cliVaultArgs.every((a) => a === 'vault=Personal'), `expected vault=Personal, got ${cliVaultArgs.join(', ')}`);
+  }
+});
+
 test('registeredVaults, openVaultPaths and findRegisteredVault read a fake obsidian.json registry', () => {
   const obsJson = {
     vaults: {
