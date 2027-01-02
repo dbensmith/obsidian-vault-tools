@@ -91,3 +91,7 @@ run = "node {{ config_root }}/scripts/github/ruleset.cjs apply"
 [tasks."github:protect:check"]
 description = "Check the main branch ruleset on GitHub against .github/rulesets/main.json without changing anything (exit 1 on drift)"
 run = "node {{ config_root }}/scripts/github/ruleset.cjs check"
+
+[tasks."netbox:snapshot"]
+description = "Generate a read-only offline Markdown snapshot from NetBox (reads NETBOX_TOKEN from env; pass --url and --out)"
+run = "node {{ config_root }}/scripts/netbox/snapshot.cjs"
